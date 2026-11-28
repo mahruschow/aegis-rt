@@ -178,6 +178,10 @@ add_executable(test_kalman_control tests/test_kalman_control.cpp)
 target_link_libraries(test_kalman_control PRIVATE aegis_core)
 add_test(NAME KalmanAndSe3ControllerTest COMMAND test_kalman_control)
 
+add_executable(test_control_telemetry tests/test_control_telemetry.cpp)
+target_link_libraries(test_control_telemetry PRIVATE aegis_core)
+add_test(NAME ControlTelemetryAndClosedLoopTest COMMAND test_control_telemetry)
+
 add_executable(test_letterbox_decode tests/test_letterbox_decode.cpp)
 target_link_libraries(test_letterbox_decode PRIVATE aegis_core)
 add_test(NAME LetterboxAndDecodeParityTest COMMAND test_letterbox_decode)
