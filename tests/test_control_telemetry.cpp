@@ -1,4 +1,5 @@
 #include "aegis/control/controller.hpp"
+#include "aegis/control/disturbance_observer.hpp"
 #include "aegis/control/kalman_tracker.hpp"
 #include "aegis/control/rover_controller.hpp"
 #include "aegis/core/frame_types.hpp"
@@ -12,8 +13,10 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <random>
 #include <string>
+#include <utility>
 #include <vector>
 
 #define AEGIS_REQUIRE(cond)                                                     \
@@ -470,9 +473,148 @@ void test_rover_symmetry_and_closed_loop() {
     AEGIS_REQUIRE(std::abs(rover_with_avoid[1] - cfg.standoff_distance_m) < 0.35);
 }
 
+void test_disturbance_observer_and_wind_rejection() {
+    control::QuadrotorController::Config ctrl_cfg{};
+    control::QuadrotorController ctrl(ctrl_cfg);
+    control::DisturbanceObserver3D::Config dob_cfg{};
+    control::DisturbanceObserver3D dob(dob_cfg);
+
+    // 1. Uninitialized observer returns zero and non-finite inputs to controller stay finite
+    core::DroneState hover{};
+    hover.pos = {0.0, 0.0, 1.55};
+    hover.quat = {1.0, 0.0, 0.0, 0.0};
+    AEGIS_REQUIRE(!dob.initialized());
+    const core::Vec3 init_est = dob.estimate(hover);
+    AEGIS_REQUIRE(init_est.norm() == 0.0);
+
+    core::TargetEstimate3D target{};
+    target.pos_world = {2.6, 0.0, 1.30};
+    target.valid = true;
+    double clr = 0.0;
+    const auto nan_cmd = ctrl.compute_command(
+        hover, target, nullptr, 0,
+        {std::numeric_limits<double>::quiet_NaN(), 0.0, std::numeric_limits<double>::infinity()},
+        clr);
+    for (double f : nan_cmd.motor_thrusts_n) {
+        AEGIS_REQUIRE(std::isfinite(f));
+        AEGIS_REQUIRE(f >= ctrl_cfg.min_motor_thrust_n - 1e-9 && f <= ctrl_cfg.max_motor_thrust_n + 1e-9);
+    }
+
+    // 2. Nominal hover produces zero estimated disturbance
+    for (int i = 0; i < 100; ++i) {
+        const auto est = dob.estimate(hover);
+        const auto cmd = ctrl.compute_command(hover, target, nullptr, 0, est, clr);
+        dob.advance(hover, cmd, 0.005);
+    }
+    AEGIS_REQUIRE(dob.initialized());
+    AEGIS_REQUIRE(dob.last_estimate().norm() < 1e-3);
+
+    // 3. Anti-windup saturation bounds & reset()
+    core::DroneState windup_state = hover;
+    const core::RotorCommand zero_thrust_cmd{};
+    for (int i = 0; i < 400; ++i) {
+        windup_state.vel.x += 0.25;
+        windup_state.vel.y -= 0.20;
+        windup_state.vel.z += 0.15;
+        dob.advance(windup_state, zero_thrust_cmd, 0.005);
+    }
+    const core::Vec3 sat_est = dob.estimate(windup_state);
+    AEGIS_REQUIRE(std::abs(sat_est.x) <= dob_cfg.max_accel_xy_mps2 + 1e-9);
+    AEGIS_REQUIRE(std::abs(sat_est.y) <= dob_cfg.max_accel_xy_mps2 + 1e-9);
+    AEGIS_REQUIRE(std::abs(sat_est.z) <= dob_cfg.max_accel_z_mps2 + 1e-9);
+
+    dob.reset();
+    AEGIS_REQUIRE(!dob.initialized());
+    AEGIS_REQUIRE(dob.last_estimate().norm() == 0.0);
+
+    // 4. Closed-loop 6-DOF hover under sustained 3D wind gust +20% payload mass mismatch
+    auto run_disturbed_hover = [&](bool enable_dob) {
+        control::DisturbanceObserver3D obs_local(dob_cfg);
+        core::DroneState sim{};
+        sim.pos = {0.0, 0.0, 1.55};
+        sim.quat = {1.0, 0.0, 0.0, 0.0};
+
+        constexpr double dt = 0.005;  // 200 Hz
+        constexpr double kTrueMassKg = 1.26;  // +20% payload mass over nominal 1.05 kg
+        constexpr double kIx = 0.0095, kIy = 0.0095, kIz = 0.0175;
+        const core::Vec3 wind_force_n{-2.8, 2.2, 0.0};
+
+        core::Vec3 final_dist_est{};
+        for (int step = 0; step < 1200; ++step) {  // 6.0 seconds
+            const core::Vec3 dist_ff = enable_dob ? obs_local.estimate(sim) : core::Vec3{};
+            double step_clr = 0.0;
+            const auto u = ctrl.compute_command(sim, target, nullptr, 0, dist_ff, step_clr);
+            if (enable_dob) {
+                obs_local.advance(sim, u, dt);
+                final_dist_est = obs_local.last_estimate();
+            }
+
+            const double thrust = u.motor_thrusts_n[0] + u.motor_thrusts_n[1] +
+                                  u.motor_thrusts_n[2] + u.motor_thrusts_n[3];
+            const double mx = ctrl_cfg.arm_length_m * (-u.motor_thrusts_n[0] + u.motor_thrusts_n[1] +
+                                                        u.motor_thrusts_n[2] - u.motor_thrusts_n[3]);
+            const double my = ctrl_cfg.arm_length_m * (-u.motor_thrusts_n[0] - u.motor_thrusts_n[1] +
+                                                        u.motor_thrusts_n[2] + u.motor_thrusts_n[3]);
+            const double mz = ctrl_cfg.yaw_torque_coeff * (u.motor_thrusts_n[0] - u.motor_thrusts_n[1] +
+                                                           u.motor_thrusts_n[2] - u.motor_thrusts_n[3]);
+
+            const core::Vec3 thrust_world = sim.quat.rotate_body_to_world({0.0, 0.0, thrust});
+            const core::Vec3 accel{
+                (thrust_world.x + wind_force_n.x) / kTrueMassKg,
+                (thrust_world.y + wind_force_n.y) / kTrueMassKg,
+                (thrust_world.z + wind_force_n.z) / kTrueMassKg - ctrl_cfg.gravity};
+            sim.vel += accel * dt;
+            sim.pos += sim.vel * dt;
+
+            const core::Vec3 Iw{kIx * sim.omega_body.x, kIy * sim.omega_body.y, kIz * sim.omega_body.z};
+            const core::Vec3 coriolis = sim.omega_body.cross(Iw);
+            sim.omega_body.x += ((mx - coriolis.x) / kIx) * dt;
+            sim.omega_body.y += ((my - coriolis.y) / kIy) * dt;
+            sim.omega_body.z += ((mz - coriolis.z) / kIz) * dt;
+
+            const core::Quat& q = sim.quat;
+            const core::Vec3& w = sim.omega_body;
+            const core::Quat q_dot{
+                0.5 * (-q.x * w.x - q.y * w.y - q.z * w.z),
+                0.5 * ( q.w * w.x + q.y * w.z - q.z * w.y),
+                0.5 * ( q.w * w.y - q.x * w.z + q.z * w.x),
+                0.5 * ( q.w * w.z + q.x * w.y - q.y * w.x)};
+            sim.quat = normalize_quat({
+                q.w + q_dot.w * dt,
+                q.x + q_dot.x * dt,
+                q.y + q_dot.y * dt,
+                q.z + q_dot.z * dt});
+        }
+
+        const double standoff_err = std::abs((target.pos_world - sim.pos).norm_xy() - ctrl_cfg.standoff_distance_m);
+        const double z_err = std::abs(sim.pos.z - 1.55);
+        const double controlled_err = std::hypot(standoff_err, z_err);
+        return std::pair<double, core::Vec3>{controlled_err, final_dist_est};
+    };
+
+    const auto [err_no_dob, est_zero] = run_disturbed_hover(false);
+    const auto [err_with_dob, est_dob] = run_disturbed_hover(true);
+    (void)est_zero;
+
+    if (err_with_dob >= 0.03) {
+        std::cerr << "Disturbed hover err_no_dob=" << err_no_dob
+                  << " err_with_dob=" << err_with_dob
+                  << " est=(" << est_dob.x << ", " << est_dob.y << ", " << est_dob.z << ")\n";
+    }
+    AEGIS_REQUIRE(err_no_dob > 0.25);
+    AEGIS_REQUIRE(err_with_dob < 0.03);
+    AEGIS_REQUIRE(err_with_dob < err_no_dob * 0.10);
+    // Observer learns both lateral wind acceleration (-2.8/1.05, +2.2/1.05 in nominal-mass units)
+    // and vertical gravity-mismatch acceleration (-(0.21/1.05)*g)
+    AEGIS_REQUIRE(std::abs(est_dob.x - (-2.6667)) < 0.15);
+    AEGIS_REQUIRE(std::abs(est_dob.y - ( 2.0952)) < 0.15);
+    AEGIS_REQUIRE(std::abs(est_dob.z - (-1.9620)) < 0.10);
+}
+
 void benchmark_realtime_control_pipeline() {
     control::KalmanTracker3D kf;
     control::QuadrotorController drone_ctrl;
+    control::DisturbanceObserver3D dob;
     control::AckermannRoverController rover_ctrl;
 
     const std::array<control::ObstacleCylinder, 3> obstacles{{
@@ -502,7 +644,10 @@ void benchmark_realtime_control_pipeline() {
         const auto est = kf.estimate();
         double clr_d = 0.0;
         double clr_r = 0.0;
-        const auto d_cmd = drone_ctrl.compute_command(drone, est, obstacles.data(), obstacles.size(), clr_d);
+        const auto dist_ff = dob.estimate(drone);
+        const auto d_cmd = drone_ctrl.compute_command(
+            drone, est, obstacles.data(), obstacles.size(), dist_ff, clr_d);
+        dob.advance(drone, d_cmd, 0.005);
         const auto r_cmd = rover_ctrl.compute_command(drone, est, obstacles.data(), obstacles.size(), clr_r);
         sink += d_cmd.motor_thrusts_n[0] + r_cmd.motor_thrusts_n[0] + clr_d + clr_r;
     }
@@ -525,6 +670,7 @@ int main() {
     test_kalman_latency_and_long_horizon_stability();
     test_quadrotor_invariants_and_closed_loop();
     test_rover_symmetry_and_closed_loop();
+    test_disturbance_observer_and_wind_rejection();
     benchmark_realtime_control_pipeline();
     return 0;
 }

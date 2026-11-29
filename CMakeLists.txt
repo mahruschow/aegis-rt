@@ -90,6 +90,7 @@ endif()
 add_library(aegis_core STATIC
     src/control/kalman_tracker.cpp
     src/control/controller.cpp
+    src/control/disturbance_observer.cpp
     src/control/rover_controller.cpp
 )
 target_include_directories(aegis_core PUBLIC include)

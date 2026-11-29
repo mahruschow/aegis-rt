@@ -45,6 +45,18 @@ core::RotorCommand QuadrotorController::compute_command(
     const ObstacleCylinder* obstacles,
     std::size_t num_obstacles,
     double& out_min_obstacle_clearance_m) const noexcept {
+    return compute_command(
+        drone, target, obstacles, num_obstacles, core::Vec3{0.0, 0.0, 0.0},
+        out_min_obstacle_clearance_m);
+}
+
+core::RotorCommand QuadrotorController::compute_command(
+    const core::DroneState& drone,
+    const core::TargetEstimate3D& target,
+    const ObstacleCylinder* obstacles,
+    std::size_t num_obstacles,
+    const core::Vec3& estimated_disturbance_accel_world,
+    double& out_min_obstacle_clearance_m) const noexcept {
 
     out_min_obstacle_clearance_m = 99.0;
 
@@ -127,10 +139,15 @@ core::RotorCommand QuadrotorController::compute_command(
         vel_cmd.y *= cfg_.max_vel_xy / vel_xy_norm;
     }
 
+    const core::Vec3 dist_ff{
+        std::isfinite(estimated_disturbance_accel_world.x) ? estimated_disturbance_accel_world.x : 0.0,
+        std::isfinite(estimated_disturbance_accel_world.y) ? estimated_disturbance_accel_world.y : 0.0,
+        std::isfinite(estimated_disturbance_accel_world.z) ? estimated_disturbance_accel_world.z : 0.0};
+
     core::Vec3 accel_des{
-        cfg_.kd_vel_xy * (vel_cmd.x - drone.vel.x) + accel_repulsive.x,
-        cfg_.kd_vel_xy * (vel_cmd.y - drone.vel.y) + accel_repulsive.y,
-        cfg_.kp_pos_z * pos_err.z + cfg_.kd_vel_z * (desired_vel.z - drone.vel.z) + cfg_.gravity};
+        cfg_.kd_vel_xy * (vel_cmd.x - drone.vel.x) + accel_repulsive.x - dist_ff.x,
+        cfg_.kd_vel_xy * (vel_cmd.y - drone.vel.y) + accel_repulsive.y - dist_ff.y,
+        cfg_.kp_pos_z * pos_err.z + cfg_.kd_vel_z * (desired_vel.z - drone.vel.z) + cfg_.gravity - dist_ff.z};
 
     accel_des.z = std::max(2.0, accel_des.z);
     const double max_horiz_accel = accel_des.z * std::tan(cfg_.max_tilt_rad);

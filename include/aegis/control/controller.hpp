@@ -68,6 +68,14 @@ public:
         std::size_t num_obstacles,
         double& out_min_obstacle_clearance_m) const noexcept;
 
+    [[nodiscard]] core::RotorCommand compute_command(
+        const core::DroneState& drone,
+        const core::TargetEstimate3D& target,
+        const ObstacleCylinder* obstacles,
+        std::size_t num_obstacles,
+        const core::Vec3& estimated_disturbance_accel_world,
+        double& out_min_obstacle_clearance_m) const noexcept;
+
 private:
     Config cfg_;
 };

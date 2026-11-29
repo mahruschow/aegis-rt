@@ -4,6 +4,7 @@
 #include "aegis/backends/trt_backend.hpp"
 #endif
 #include "aegis/control/controller.hpp"
+#include "aegis/control/disturbance_observer.hpp"
 #include "aegis/control/kalman_tracker.hpp"
 #include "aegis/control/rover_controller.hpp"
 #include "aegis/core/frame_types.hpp"
@@ -172,6 +173,7 @@ int main(int argc, char** argv) {
 
         aegis::control::KalmanTracker3D tracker;
         aegis::control::QuadrotorController drone_controller;
+        aegis::control::DisturbanceObserver3D wind_observer;
         aegis::control::AckermannRoverController rover_controller;
         aegis::core::TelemetryRecorder telemetry(static_cast<std::size_t>(opts.num_frames));
 
@@ -322,7 +324,17 @@ int main(int argc, char** argv) {
             for (int sub = 0; sub < 3; ++sub) {
                 double obs_clearance = 0.0;
                 const auto drone_st = sim.current_drone_state();
-                const auto rotor_cmd = compute_vehicle_cmd(drone_st, est_copy, obs_clearance);
+                aegis::core::RotorCommand rotor_cmd{};
+                if (sim.is_rover()) {
+                    rotor_cmd = rover_controller.compute_command(
+                        drone_st, est_copy, sim.obstacles().data(), sim.obstacles().size(), obs_clearance);
+                } else {
+                    const auto dist_accel = wind_observer.estimate(drone_st);
+                    rotor_cmd = drone_controller.compute_command(
+                        drone_st, est_copy, sim.obstacles().data(), sim.obstacles().size(),
+                        dist_accel, obs_clearance);
+                    wind_observer.advance(drone_st, rotor_cmd, 0.005);
+                }
                 sim.step_physics(rotor_cmd, 1);
             }
 
