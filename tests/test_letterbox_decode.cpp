@@ -89,12 +89,15 @@ int main() {
     // 5. Verify CpuPreprocessPlan matches golden cpu_preprocess_letterbox_nchw (<1e-5) across aspect ratios
     std::mt19937 rng(1337);
     std::uniform_int_distribution<int> pix_dist(0, 255);
-    struct Case { int sw, sh, dw, dh; };
+    struct Case { int sw, sh, dw, dh; bool expect_2x_box; };
     const Case cases[] = {
-        {640, 480, 320, 320},   // Landscape 4:3 -> square letterbox
-        {480, 640, 320, 320},   // Portrait 3:4 -> square pillarbox
-        {1280, 720, 416, 416},  // Non-integer 16:9 downsample
-        {320, 320, 320, 320},   // 1:1 identity geometry
+        {640, 480, 320, 320, true},    // Landscape 4:3 -> exact 2:1 box downsample
+        {480, 640, 320, 320, true},    // Portrait 3:4 -> exact 2:1 box downsample with pillarbox
+        {480, 640, 300, 300, false},   // Portrait 3:4 -> non-2x general bilinear with pillarbox
+        {1280, 720, 416, 416, false},  // Non-integer 16:9 downsample (general bilinear)
+        {320, 320, 320, 320, false},   // 1:1 identity geometry
+        {642, 480, 321, 321, true},    // Odd width -> exercises 2x box NEON + scalar tail
+        {333, 251, 223, 223, false},   // Prime dimensions -> exercises general NEON + scalar tail
     };
 
     float worst_diff = 0.0f;
@@ -110,6 +113,7 @@ int main() {
 
         backends::cpu_preprocess_letterbox_nchw(img.data(), m, ref_buf.data());
         backends::CpuPreprocessPlan plan(c.sw, c.sh, c.dw, c.dh);
+        assert(plan.is_exact_2x_box() == c.expect_2x_box);
         plan.execute(img.data(), plan_buf.data());
 
         for (std::size_t i = 0; i < out_floats; ++i) {

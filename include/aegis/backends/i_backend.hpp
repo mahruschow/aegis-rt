@@ -8,6 +8,10 @@
 #include <string>
 #include <vector>
 
+#if defined(__ARM_NEON) || defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
 namespace aegis::backends {
 
 struct LetterboxMeta {
@@ -42,8 +46,10 @@ struct LetterboxMeta {
  * @brief Precomputed separable bilinear + letterbox plan for zero-allocation CPU preprocessing.
  *
  * Hoists all floating-point coordinate mapping, clamping, and floor operations out of the
- * per-pixel loop into 1D horizontal/vertical lookup tables, folds `1/255` scaling into vertical
- * weights, and uses `std::fill_n` for SIMD-vectorizable letterbox border fills.
+ * per-pixel loop into Structure-of-Arrays (SoA) 1D lookup tables, folds `1/255` scaling into
+ * vertical weights, uses `std::fill_n` for SIMD-vectorizable letterbox border fills, and
+ * dispatches to ARM NEON vector intrinsics (including an 8-pixel `vld3q_u8` + `vpaddlq_u8`
+ * 2x2 box-downsample fast path when geometry is an exact 2:1 reduction).
  */
 class CpuPreprocessPlan {
 public:
@@ -71,7 +77,11 @@ public:
         constexpr float kInv255 = 1.0f / 255.0f;
         const std::size_t row_stride = static_cast<std::size_t>(src_w) * 3;
 
-        x_lut_.resize(static_cast<std::size_t>(meta_.resized_w));
+        const auto rw = static_cast<std::size_t>(meta_.resized_w);
+        x_off0_.resize(rw);
+        x_off1_.resize(rw);
+        x_wx0_.resize(rw);
+        x_wx1_.resize(rw);
         for (int inner_x = 0; inner_x < meta_.resized_w; ++inner_x) {
             const float src_xf = std::clamp(
                 (static_cast<float>(inner_x) + 0.5f) / meta_.scale - 0.5f,
@@ -80,12 +90,11 @@ public:
             const int x1 = std::min(x0 + 1, src_w - 1);
             const float wx1 = src_xf - static_cast<float>(x0);
             const float wx0 = 1.0f - wx1;
-            x_lut_[static_cast<std::size_t>(inner_x)] = HorizontalSample{
-                static_cast<std::size_t>(x0) * 3,
-                static_cast<std::size_t>(x1) * 3,
-                wx0,
-                wx1
-            };
+            const auto idx = static_cast<std::size_t>(inner_x);
+            x_off0_[idx] = static_cast<uint32_t>(x0) * 3u;
+            x_off1_[idx] = static_cast<uint32_t>(x1) * 3u;
+            x_wx0_[idx]  = wx0;
+            x_wx1_[idx]  = wx1;
         }
 
         y_lut_.resize(static_cast<std::size_t>(meta_.resized_h));
@@ -105,11 +114,13 @@ public:
             };
         }
 
+        is_exact_2x_box_ = detect_exact_2x_box(row_stride, kInv255);
         configured_ = true;
     }
 
     [[nodiscard]] const LetterboxMeta& meta() const noexcept { return meta_; }
     [[nodiscard]] bool is_configured() const noexcept { return configured_; }
+    [[nodiscard]] bool is_exact_2x_box() const noexcept { return is_exact_2x_box_; }
 
     void execute(const uint8_t* src_rgb_hwc, float* dst_nchw) const noexcept {
         if (!configured_) {
@@ -142,7 +153,11 @@ public:
         const int left_pad = dx_begin_;
         const int right_pad = dst_w - dx_end_;
         const int active_w = dx_end_ - dx_begin_;
-        const HorizontalSample* xs_ptr = x_lut_.data() + (dx_begin_ - meta_.pad_x);
+        const std::size_t x_lut_off = static_cast<std::size_t>(dx_begin_ - meta_.pad_x);
+        const uint32_t* off0_ptr = x_off0_.data() + x_lut_off;
+        const uint32_t* off1_ptr = x_off1_.data() + x_lut_off;
+        const float* wx0_ptr = x_wx0_.data() + x_lut_off;
+        const float* wx1_ptr = x_wx1_.data() + x_lut_off;
 
         for (int dy = dy_begin_; dy < dy_end_; ++dy) {
             const std::size_t row_off = static_cast<std::size_t>(dy) * dst_w;
@@ -167,35 +182,17 @@ public:
             float* dst_g = ch_g + row_off + dx_begin_;
             float* dst_b = ch_b + row_off + dx_begin_;
 
-            for (int i = 0; i < active_w; ++i) {
-                const HorizontalSample xs = xs_ptr[i];
-                const uint8_t* p00 = row0 + xs.off0;
-                const uint8_t* p01 = row0 + xs.off1;
-                const uint8_t* p10 = row1 + xs.off0;
-                const uint8_t* p11 = row1 + xs.off1;
-
-                const float h0_r = xs.wx0 * static_cast<float>(p00[0]) + xs.wx1 * static_cast<float>(p01[0]);
-                const float h1_r = xs.wx0 * static_cast<float>(p10[0]) + xs.wx1 * static_cast<float>(p11[0]);
-                const float h0_g = xs.wx0 * static_cast<float>(p00[1]) + xs.wx1 * static_cast<float>(p01[1]);
-                const float h1_g = xs.wx0 * static_cast<float>(p10[1]) + xs.wx1 * static_cast<float>(p11[1]);
-                const float h0_b = xs.wx0 * static_cast<float>(p00[2]) + xs.wx1 * static_cast<float>(p01[2]);
-                const float h1_b = xs.wx0 * static_cast<float>(p10[2]) + xs.wx1 * static_cast<float>(p11[2]);
-
-                dst_r[i] = wy0 * h0_r + wy1 * h1_r;
-                dst_g[i] = wy0 * h0_g + wy1 * h1_g;
-                dst_b[i] = wy0 * h0_b + wy1 * h1_b;
+            if (is_exact_2x_box_) {
+                execute_row_2x_box(row0, row1, active_w, dst_r, dst_g, dst_b);
+            } else {
+                execute_row_bilinear(
+                    row0, row1, wy0, wy1, off0_ptr, off1_ptr, wx0_ptr, wx1_ptr,
+                    active_w, dst_r, dst_g, dst_b);
             }
         }
     }
 
 private:
-    struct HorizontalSample {
-        std::size_t off0;
-        std::size_t off1;
-        float wx0;
-        float wx1;
-    };
-
     struct VerticalSample {
         std::size_t row0_off;
         std::size_t row1_off;
@@ -203,13 +200,191 @@ private:
         float wy1_norm;
     };
 
+    [[nodiscard]] bool detect_exact_2x_box(std::size_t row_stride, float inv_255) const noexcept {
+        const int active_w = dx_end_ - dx_begin_;
+        const int active_h = dy_end_ - dy_begin_;
+        if (active_w <= 0 || active_h <= 0 ||
+            dx_begin_ != meta_.pad_x || dy_begin_ != meta_.pad_y ||
+            meta_.src_w < active_w * 2 || meta_.src_h < active_h * 2) {
+            return false;
+        }
+        for (int i = 0; i < active_w; ++i) {
+            const auto idx = static_cast<std::size_t>(i);
+            if (x_off0_[idx] != static_cast<uint32_t>(i * 2) * 3u ||
+                x_off1_[idx] != static_cast<uint32_t>(i * 2 + 1) * 3u ||
+                std::abs(x_wx0_[idx] - 0.5f) > 1e-6f ||
+                std::abs(x_wx1_[idx] - 0.5f) > 1e-6f) {
+                return false;
+            }
+        }
+        const float half_norm = 0.5f * inv_255;
+        for (int j = 0; j < active_h; ++j) {
+            const auto& ys = y_lut_[static_cast<std::size_t>(j)];
+            if (ys.row0_off != static_cast<std::size_t>(j * 2) * row_stride ||
+                ys.row1_off != static_cast<std::size_t>(j * 2 + 1) * row_stride ||
+                std::abs(ys.wy0_norm - half_norm) > 1e-8f ||
+                std::abs(ys.wy1_norm - half_norm) > 1e-8f) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    static void execute_row_2x_box(
+        const uint8_t* row0,
+        const uint8_t* row1,
+        int active_w,
+        float* dst_r,
+        float* dst_g,
+        float* dst_b) noexcept {
+
+        constexpr float kQuarterInv255 = 0.25f / 255.0f;
+        int i = 0;
+#if defined(__ARM_NEON) || defined(__aarch64__)
+        const float32x4_t v_scale = vdupq_n_f32(kQuarterInv255);
+        for (; i + 8 <= active_w; i += 8) {
+            const uint8_t* s0 = row0 + static_cast<std::size_t>(i) * 6u;
+            const uint8_t* s1 = row1 + static_cast<std::size_t>(i) * 6u;
+            const uint8x16x3_t rgb0 = vld3q_u8(s0);
+            const uint8x16x3_t rgb1 = vld3q_u8(s1);
+
+            const uint16x8_t r_h0 = vpaddlq_u8(rgb0.val[0]);
+            const uint16x8_t r_h1 = vpaddlq_u8(rgb1.val[0]);
+            const uint16x8_t g_h0 = vpaddlq_u8(rgb0.val[1]);
+            const uint16x8_t g_h1 = vpaddlq_u8(rgb1.val[1]);
+            const uint16x8_t b_h0 = vpaddlq_u8(rgb0.val[2]);
+            const uint16x8_t b_h1 = vpaddlq_u8(rgb1.val[2]);
+
+            const uint32x4_t r_lo = vaddl_u16(vget_low_u16(r_h0), vget_low_u16(r_h1));
+            const uint32x4_t r_hi = vaddl_u16(vget_high_u16(r_h0), vget_high_u16(r_h1));
+            const uint32x4_t g_lo = vaddl_u16(vget_low_u16(g_h0), vget_low_u16(g_h1));
+            const uint32x4_t g_hi = vaddl_u16(vget_high_u16(g_h0), vget_high_u16(g_h1));
+            const uint32x4_t b_lo = vaddl_u16(vget_low_u16(b_h0), vget_low_u16(b_h1));
+            const uint32x4_t b_hi = vaddl_u16(vget_high_u16(b_h0), vget_high_u16(b_h1));
+
+            vst1q_f32(dst_r + i,     vmulq_f32(vcvtq_f32_u32(r_lo), v_scale));
+            vst1q_f32(dst_r + i + 4, vmulq_f32(vcvtq_f32_u32(r_hi), v_scale));
+            vst1q_f32(dst_g + i,     vmulq_f32(vcvtq_f32_u32(g_lo), v_scale));
+            vst1q_f32(dst_g + i + 4, vmulq_f32(vcvtq_f32_u32(g_hi), v_scale));
+            vst1q_f32(dst_b + i,     vmulq_f32(vcvtq_f32_u32(b_lo), v_scale));
+            vst1q_f32(dst_b + i + 4, vmulq_f32(vcvtq_f32_u32(b_hi), v_scale));
+        }
+#endif
+        for (; i < active_w; ++i) {
+            const uint8_t* s0 = row0 + static_cast<std::size_t>(i) * 6u;
+            const uint8_t* s1 = row1 + static_cast<std::size_t>(i) * 6u;
+            const int sum_r = static_cast<int>(s0[0]) + s0[3] + s1[0] + s1[3];
+            const int sum_g = static_cast<int>(s0[1]) + s0[4] + s1[1] + s1[4];
+            const int sum_b = static_cast<int>(s0[2]) + s0[5] + s1[2] + s1[5];
+            dst_r[i] = static_cast<float>(sum_r) * kQuarterInv255;
+            dst_g[i] = static_cast<float>(sum_g) * kQuarterInv255;
+            dst_b[i] = static_cast<float>(sum_b) * kQuarterInv255;
+        }
+    }
+
+    static void execute_row_bilinear(
+        const uint8_t* row0,
+        const uint8_t* row1,
+        float wy0,
+        float wy1,
+        const uint32_t* off0_ptr,
+        const uint32_t* off1_ptr,
+        const float* wx0_ptr,
+        const float* wx1_ptr,
+        int active_w,
+        float* dst_r,
+        float* dst_g,
+        float* dst_b) noexcept {
+
+        int i = 0;
+#if defined(__ARM_NEON) || defined(__aarch64__)
+        const float32x4_t v_wy0 = vdupq_n_f32(wy0);
+        const float32x4_t v_wy1 = vdupq_n_f32(wy1);
+        for (; i + 4 <= active_w; i += 4) {
+            const uint8_t* p00_0 = row0 + off0_ptr[i + 0];
+            const uint8_t* p00_1 = row0 + off0_ptr[i + 1];
+            const uint8_t* p00_2 = row0 + off0_ptr[i + 2];
+            const uint8_t* p00_3 = row0 + off0_ptr[i + 3];
+
+            const uint8_t* p01_0 = row0 + off1_ptr[i + 0];
+            const uint8_t* p01_1 = row0 + off1_ptr[i + 1];
+            const uint8_t* p01_2 = row0 + off1_ptr[i + 2];
+            const uint8_t* p01_3 = row0 + off1_ptr[i + 3];
+
+            const uint8_t* p10_0 = row1 + off0_ptr[i + 0];
+            const uint8_t* p10_1 = row1 + off0_ptr[i + 1];
+            const uint8_t* p10_2 = row1 + off0_ptr[i + 2];
+            const uint8_t* p10_3 = row1 + off0_ptr[i + 3];
+
+            const uint8_t* p11_0 = row1 + off1_ptr[i + 0];
+            const uint8_t* p11_1 = row1 + off1_ptr[i + 1];
+            const uint8_t* p11_2 = row1 + off1_ptr[i + 2];
+            const uint8_t* p11_3 = row1 + off1_ptr[i + 3];
+
+            const uint32x4_t u00_r = {p00_0[0], p00_1[0], p00_2[0], p00_3[0]};
+            const uint32x4_t u01_r = {p01_0[0], p01_1[0], p01_2[0], p01_3[0]};
+            const uint32x4_t u10_r = {p10_0[0], p10_1[0], p10_2[0], p10_3[0]};
+            const uint32x4_t u11_r = {p11_0[0], p11_1[0], p11_2[0], p11_3[0]};
+
+            const uint32x4_t u00_g = {p00_0[1], p00_1[1], p00_2[1], p00_3[1]};
+            const uint32x4_t u01_g = {p01_0[1], p01_1[1], p01_2[1], p01_3[1]};
+            const uint32x4_t u10_g = {p10_0[1], p10_1[1], p10_2[1], p10_3[1]};
+            const uint32x4_t u11_g = {p11_0[1], p11_1[1], p11_2[1], p11_3[1]};
+
+            const uint32x4_t u00_b = {p00_0[2], p00_1[2], p00_2[2], p00_3[2]};
+            const uint32x4_t u01_b = {p01_0[2], p01_1[2], p01_2[2], p01_3[2]};
+            const uint32x4_t u10_b = {p10_0[2], p10_1[2], p10_2[2], p10_3[2]};
+            const uint32x4_t u11_b = {p11_0[2], p11_1[2], p11_2[2], p11_3[2]};
+
+            const float32x4_t wx0 = vld1q_f32(wx0_ptr + i);
+            const float32x4_t wx1 = vld1q_f32(wx1_ptr + i);
+
+            const float32x4_t h0_r = vfmaq_f32(vmulq_f32(wx0, vcvtq_f32_u32(u00_r)), wx1, vcvtq_f32_u32(u01_r));
+            const float32x4_t h1_r = vfmaq_f32(vmulq_f32(wx0, vcvtq_f32_u32(u10_r)), wx1, vcvtq_f32_u32(u11_r));
+            const float32x4_t h0_g = vfmaq_f32(vmulq_f32(wx0, vcvtq_f32_u32(u00_g)), wx1, vcvtq_f32_u32(u01_g));
+            const float32x4_t h1_g = vfmaq_f32(vmulq_f32(wx0, vcvtq_f32_u32(u10_g)), wx1, vcvtq_f32_u32(u11_g));
+            const float32x4_t h0_b = vfmaq_f32(vmulq_f32(wx0, vcvtq_f32_u32(u00_b)), wx1, vcvtq_f32_u32(u01_b));
+            const float32x4_t h1_b = vfmaq_f32(vmulq_f32(wx0, vcvtq_f32_u32(u10_b)), wx1, vcvtq_f32_u32(u11_b));
+
+            vst1q_f32(dst_r + i, vfmaq_f32(vmulq_f32(v_wy0, h0_r), v_wy1, h1_r));
+            vst1q_f32(dst_g + i, vfmaq_f32(vmulq_f32(v_wy0, h0_g), v_wy1, h1_g));
+            vst1q_f32(dst_b + i, vfmaq_f32(vmulq_f32(v_wy0, h0_b), v_wy1, h1_b));
+        }
+#endif
+        for (; i < active_w; ++i) {
+            const uint32_t off0 = off0_ptr[i];
+            const uint32_t off1 = off1_ptr[i];
+            const float wx0 = wx0_ptr[i];
+            const float wx1 = wx1_ptr[i];
+            const uint8_t* p00 = row0 + off0;
+            const uint8_t* p01 = row0 + off1;
+            const uint8_t* p10 = row1 + off0;
+            const uint8_t* p11 = row1 + off1;
+
+            const float h0_r = wx0 * static_cast<float>(p00[0]) + wx1 * static_cast<float>(p01[0]);
+            const float h1_r = wx0 * static_cast<float>(p10[0]) + wx1 * static_cast<float>(p11[0]);
+            const float h0_g = wx0 * static_cast<float>(p00[1]) + wx1 * static_cast<float>(p01[1]);
+            const float h1_g = wx0 * static_cast<float>(p10[1]) + wx1 * static_cast<float>(p11[1]);
+            const float h0_b = wx0 * static_cast<float>(p00[2]) + wx1 * static_cast<float>(p01[2]);
+            const float h1_b = wx0 * static_cast<float>(p10[2]) + wx1 * static_cast<float>(p11[2]);
+
+            dst_r[i] = wy0 * h0_r + wy1 * h1_r;
+            dst_g[i] = wy0 * h0_g + wy1 * h1_g;
+            dst_b[i] = wy0 * h0_b + wy1 * h1_b;
+        }
+    }
+
     LetterboxMeta meta_{};
     int dx_begin_{0};
     int dx_end_{0};
     int dy_begin_{0};
     int dy_end_{0};
     bool configured_{false};
-    std::vector<HorizontalSample> x_lut_{};
+    bool is_exact_2x_box_{false};
+    std::vector<uint32_t> x_off0_{};
+    std::vector<uint32_t> x_off1_{};
+    std::vector<float> x_wx0_{};
+    std::vector<float> x_wx1_{};
     std::vector<VerticalSample> y_lut_{};
 };
 
@@ -361,6 +536,7 @@ inline void cpu_preprocess_letterbox_nchw(
 struct BackendTimingsUs {
     double preprocess_us{0.0};
     double inference_us{0.0};
+    double decode_us{0.0};
 };
 
 class IPerceptionBackend {
