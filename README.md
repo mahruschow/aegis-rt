@@ -85,13 +85,17 @@ flowchart LR
             ORT["ONNX Runtime (CoreML ANE / CPU)"]
         end
         KF["Latency-Compensated 3D Kalman Filter"]
+        DOB["Momentum 3D Disturbance Observer (200Hz)"]
         CTRL["SE(3) Drone / Ackermann Pure-Pursuit Controller"]
     end
 
     UAV & UGV --> SPSC
     SPSC --> CUDA --> TRT --> KF
     SPSC --> ORT --> KF
-    KF --> CTRL --> Sim
+    KF --> CTRL
+    DOB --> CTRL
+    CTRL --> Sim
+    UAV -.->|"Realized Rotor Thrusts + Vel"| DOB
 ```
 
 ---
@@ -110,19 +114,20 @@ Standard `std::mutex` + `std::queue` pipelines suffer from OS scheduler wakeups 
 </details>
 
 <details>
-<summary><strong>2. Custom Fused 2D CUDA Kernel, Separable CPU LUT &amp; Zero-Alloc Backends (<code>src/kernels/preprocess.cu</code>, <code>include/aegis/backends/i_backend.hpp</code>, <code>src/backends/ort_backend.cpp</code>)</strong></summary>
+<summary><strong>2. Custom Fused 2D CUDA Kernel, ARM NEON SIMD Preprocessing &amp; Zero-Alloc Backends (<code>src/kernels/preprocess.cu</code>, <code>include/aegis/backends/i_backend.hpp</code>, <code>src/backends/ort_backend.cpp</code>)</strong></summary>
 <br />
 
 Instead of running OpenCV `cv::resize` + `cv::cvtColor` + `float32` conversion on the CPU and copying `1.2 MB` of `float32` tensors across PCIe:
 1. **4x PCIe Bandwidth Reduction (GPU Path):** Transfers compact raw `uint8_t` camera pixels via pinned DMA host memory (`cudaMallocHost`).
 2. **Jetson Orin Unified Memory (`--jetson-zerocopy`):** Uses `cudaHostAllocMapped` so CPU camera capture and GPU CUDA threads address the **exact same physical LPDDR5 memory** with **0 bytes copied**.
 3. **Coalesced Planar Writes (`preprocess.cu`):** A single 2D thread block `(16, 16)` computes pixel-center-aligned aspect-preserving letterbox bounds, sub-pixel bilinear interpolation via `__ldg()` read-only cache loads, `[0, 1]` normalization, and coalesced planar `CHW` global writes directly into TensorRT's bound input pointer (`< 1e-5` max diff vs. golden CPU reference).
-4. **Separable 1D Bilinear LUT + Zero-Alloc ORT Binding (`CpuPreprocessPlan` &amp; `OrtBackend`):** On CPU and Apple CoreML/ANE targets, `CpuPreprocessPlan` precomputes horizontal and vertical bilinear lookup tables (folding `1/255` scaling into vertical weights and using `std::fill_n` for letterbox padding), while `OrtBackend` pre-binds persistent `Ort::Value` input and output tensors in the constructor so `infer()` executes with **zero heap allocations**.
+4. **Separable 1D Bilinear LUT + ARM NEON SIMD (`CpuPreprocessPlan`):** On CPU and Apple CoreML/ANE targets, `CpuPreprocessPlan` hoists coordinate mapping into Structure-of-Arrays (SoA) 1D lookup tables, folds `1/255` scaling into vertical weights, and dispatches to ARM NEON intrinsics (`vld3q_u8` + `vpaddlq_u8` 8-pixel `2x2` box-downsample fast path when `is_exact_2x_box()` detects an exact 2:1 reduction such as `640x480 -> 320x240`, plus a 4-pixel NEON general bilinear path).
+5. **Zero-Alloc ORT Binding &amp; Chrome-Trace Profiling (`OrtBackend`):** Pre-binds persistent `Ort::Value` input/output tensors in the constructor, enables denormal-as-zero (`session.set_denormal_as_zero`) and intra-op thread spinning, tracks allocation-free `Stats` (count, mean/min/max preprocess, inference, and decode microseconds), and supports Chrome-trace JSON export via `Options::enable_profiling` and `end_profiling()`.
 
 </details>
 
 <details>
-<summary><strong>3. Latency-Compensated Adaptive Kalman Filter &amp; Dual Vehicle Controllers (<code>src/control/</code>)</strong></summary>
+<summary><strong>3. Latency-Compensated Adaptive Kalman, Momentum 3D Disturbance Observer &amp; Dual Vehicle Controllers (<code>src/control/</code>)</strong></summary>
 <br />
 
 * **OpenGL NDC Depth Linearization &amp; Back-Projection (`mujoco_bridge.cpp`):** Linearizes perspective depth $z_{\text{near}} / (1 - z_{\text{ndc}}(1 - z_{\text{near}}/z_{\text{far}}))$ and back-projects the minimum valid depth in a $5\times 5$ patch around the 2D bounding-box centroid through pinhole intrinsics and camera extrinsics into 3D world space.
@@ -130,8 +135,13 @@ Instead of running OpenCV `cv::resize` + `cv::cvtColor` + `float32` conversion o
   * **Exact Delay Jacobian:** Accounts for perception latency $\Delta t = t_{\text{now}} - t_{\text{cap}}$ directly in both the innovation and measurement matrix $H = \begin{bmatrix} I_3 &amp; -\Delta t\, I_3 \end{bmatrix}$ so $\hat{z} = \hat{p}(t_{\text{now}}) - \Delta t\,\hat{v}(t_{\text{now}})$.
   * **Dual Outlier Gating:** Enforces both a hard Euclidean jump ceiling (`3.5 m`) and a 3-DOF Mahalanobis $\chi^2$ statistical gate ($d^2 = y^T S^{-1} y &gt; 16.27$, $99.9\%$ confidence) that naturally widens during occlusion coasting as covariance $P$ grows.
   * **NIS-Driven Adaptive $Q$ &amp; Joseph Update:** Boosts velocity process noise $Q_v$ up to $8\times$ when Normalized Innovation Squared ($\text{NIS}$) exceeds `4.50` during sudden evasive jinks (decaying at `0.88` per nominal update), and updates covariance via the symmetric Joseph form $P = (I - KH)P(I - KH)^T + KRK^T$ with zero heap allocations.
+* **Momentum-Based 3D Disturbance &amp; Mass-Mismatch Observer (`disturbance_observer.cpp`):**
+  * **First-Order Invariant Manifold:** Estimates unmodeled world-frame acceleration $\hat{a}_{\text{ext}} \in \mathbb{R}^3$ from wind gusts, drag, or payload mass mismatch without noisy velocity differentiation:
+    $$\hat{a}_{\text{ext}} = \text{clamp}\!\left(z + k_d\, v,\, -a_{\max},\, a_{\max}\right), \qquad \dot{z} = -k_d \left(\frac{T_{\text{realized}}}{m} R(q)e_z - g\, e_z + \hat{a}_{\text{ext}}\right)$$
+    with default bandwidth $k_d = 3.5\text{ rad/s}$ ($\tau \approx 0.29\text{ s}$) and axis ceilings $a_{\max,xy} = 6.0\text{ m/s}^2$, $a_{\max,z} = 5.0\text{ m/s}^2$.
+  * **Saturation-Consistent Anti-Windup:** Uses post-desaturation realized rotor thrusts $T_{\text{realized}} = \sum_{i=0}^3 f_i$ and re-anchors the auxiliary state $z_{\text{anchored}} = \hat{a}_{\text{ext}} - k_d v$ at every 200 Hz substep, rejecting sustained 3D wind gusts and `+20%` payload mass mismatches (`&lt; 0.03 m` steady-state hover error) with zero heap allocations.
 * **6-DOF Quadrotor (`controller.cpp`):**
-  * **Geometric $SO(3)$ Attitude Control:** Tracks standoff pursuit setpoints using $e_R = \frac{1}{2}(R_d^T R - R^T R_d)^\vee$ and body-rate damping.
+  * **Geometric $SO(3)$ Attitude Control + Disturbance Feedforward:** Cancels $-\hat{a}_{\text{ext}}$ in the outer-loop acceleration command and tracks standoff pursuit setpoints using $e_R = \frac{1}{2}(R_d^T R - R^T R_d)^\vee$ and body-rate damping.
   * **Vortex Potential-Field Avoidance:** Combines radial obstacle repulsion with a tangential vortex curl (`obstacle_vortex_ratio = 0.55`) when approaching collinear obstacles to break saddle-point local minima.
   * **Priority-Preserving Rotor Desaturation:** Scales roll/pitch differential only if exceeding half actuator span, shifts collective thrust within `[0.2, 7.5] N` headroom to preserve roll/pitch authority, and clips yaw differential within remaining motor headroom.
 * **4-Wheel Ackermann UGV (`rover_controller.cpp`):** Pure-Pursuit lookahead curvature $\kappa = 2 y_b / L_d^2$, exact inner/outer Ackermann wheel angles $\delta_{L,R} = \arctan\!\left(\frac{W \tan\delta}{W \mp \frac{T}{2}\tan\delta}\right)$, cornering-speed modulation ($\cos\delta$), and rear differential torque vectoring.
@@ -148,8 +158,9 @@ Every subsystem is covered by standalone C++20/CUDA verification targets wired i
 | :--- | :--- | :--- |
 | `test_spsc_queue` | `SpscQueueLockFreeTest` | Ring wrap-around bounds + 500,000 concurrent cross-thread lock-free handoffs |
 | `test_kalman_control` | `KalmanAndSe3ControllerTest` | Latency-compensated KF convergence, Euclidean + Mahalanobis $\chi^2$ outlier gating, occlusion coasting, NIS adaptive $Q$, $SE(3)$ hover, tangential vortex deflection, priority-preserving rotor desaturation, and Ackermann inner/outer steering |
-| `test_letterbox_decode` | `LetterboxAndDecodeParityTest` | Aspect-preserving letterbox NCHW layout, anchor-free grid encode/decode round-trip (`< 1e-3 px`), `CpuPreprocessPlan` LUT parity (`< 1e-5` across aspect ratios), and LUT vs. scalar microbenchmark |
-| `test_ort_backend` | `OrtZeroAllocBackendTest` | Pre-bound `Ort::Value` zero-alloc inference determinism and dynamic resolution recovery across CPU and Apple CoreML |
+| `test_control_telemetry` | `ControlTelemetryAndClosedLoopTest` | $SO(3)$ axis-angle / gimbal-lock round-trips, `TelemetryRecorder` p50/p99 &amp; CSV export, 10k-step KF stability, 6-DOF closed-loop pursuit, Ackermann steering symmetry, `DisturbanceObserver3D` wind + `+20%` payload mass rejection, and 50k-iteration pipeline latency benchmark |
+| `test_letterbox_decode` | `LetterboxAndDecodeParityTest` | Aspect-preserving letterbox NCHW layout, anchor-free grid encode/decode round-trip (`< 1e-3 px`), `CpuPreprocessPlan` exact 2x2 NEON box &amp; general LUT parity (`< 1e-5` across aspect ratios), and LUT vs. scalar microbenchmark |
+| `test_ort_backend` | `OrtZeroAllocBackendTest` | Pre-bound `Ort::Value` zero-alloc inference determinism, `OrtBackend::Stats` / Chrome-trace profiling (`end_profiling()`), and dynamic resolution recovery across CPU and Apple CoreML |
 | `test_cuda_preprocess` | `CudaPreprocessParityTest` | *(When `AEGIS_ENABLE_CUDA=ON`)* FP32/FP16 CUDA kernel numerical parity (`< 1e-5`) vs. `cpu_preprocess_letterbox_nchw` |
 
 ```bash

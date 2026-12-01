@@ -232,7 +232,7 @@
       <h2>Interactive Amdahl's Law Bottleneck Explorer</h2>
       <div class="card">
         <p style="color:var(--muted); margin-bottom:1rem;">
-          Click a hardware backend below to inspect why accelerating neural inference <strong>9.6x</strong> shifts host CPU image preprocessing from 4.3% to <strong>~30% of total frame time</strong>—motivating both our <strong>Separable 1D Bilinear LUT</strong> (<code>CpuPreprocessPlan</code>) + zero-alloc pre-bound ORT tensors on CPU/ANE and our custom fused CUDA kernel (<code>src/kernels/preprocess.cu</code>) on GPU.
+          Click a hardware backend below to inspect why accelerating neural inference <strong>9.6x</strong> shifts host CPU image preprocessing from 4.3% to <strong>~30% of total frame time</strong>—motivating our <strong>ARM NEON SIMD 2&times;2 Box-Downsample &amp; Separable Bilinear LUT</strong> (<code>CpuPreprocessPlan</code>), zero-alloc pre-bound ORT tensors with Chrome-trace profiling (<code>OrtBackend::Stats</code>), and custom fused CUDA kernel (<code>src/kernels/preprocess.cu</code>) on GPU.
         </p>
         <div class="tabs" id="tabs-backend">
           <button class="tab-btn active" onclick="setBackend('cpu', this)">ORT-CPU (FP32)</button>
@@ -265,11 +265,13 @@
       <div class="card">
         <p style="color:var(--muted); margin-bottom:1rem;">
           Explore the exact real-time algorithms running inside <code>src/control/</code>: switch between the
-          <strong>Tangential Vortex Potential-Field Avoidance</strong> simulator and the <strong>Adaptive NIS Kalman Tracker</strong>.
+          <strong>Tangential Vortex Potential-Field Avoidance</strong> simulator, the <strong>Adaptive NIS Kalman Tracker</strong>,
+          and the <strong>Momentum-Based 3D Disturbance Observer (Wind &amp; Mass Rejection)</strong>.
         </p>
         <div class="tabs" id="tabs-lab">
           <button class="tab-btn active" onclick="setLabMode('vortex', this)">1. Vortex Potential-Field Pursuit</button>
           <button class="tab-btn" onclick="setLabMode('kalman', this)">2. Adaptive NIS Kalman &amp; Outlier Gate</button>
+          <button class="tab-btn" onclick="setLabMode('dob', this)">3. 3D Disturbance Observer (Wind &amp; Mass)</button>
         </div>
 
         <div id="lab-vortex" class="lab-grid">
@@ -323,11 +325,48 @@
           </div>
         </div>
 
+        <div id="lab-dob" class="lab-grid" style="display:none;">
+          <canvas id="canvas-dob" class="lab-canvas" width="640" height="400"></canvas>
+          <div class="control-panel">
+            <div class="slider-group">
+              <div class="slider-hdr"><span>Observer Bandwidth (k<sub>d</sub>)</span><strong id="val-dob-kd">3.5 rad/s</strong></div>
+              <input id="sl-dob-kd" type="range" min="0.5" max="6.0" step="0.25" value="3.5" />
+              <p style="font-size:0.78rem; color:var(--muted); margin-top:0.35rem;">
+                Matches <code>DisturbanceObserver3D::Config::observer_gain_rad_s</code> (&tau; = 1/k<sub>d</sub> &approx; 0.29 s) without velocity differentiation.
+              </p>
+            </div>
+            <div class="slider-group">
+              <div class="slider-hdr"><span>Crosswind Force (F<sub>x</sub>)</span><strong id="val-dob-wind">-2.8 N</strong></div>
+              <input id="sl-dob-wind" type="range" min="-3.5" max="3.5" step="0.1" value="-2.8" />
+            </div>
+            <div class="slider-group">
+              <div class="slider-hdr"><span>Payload Mass Mismatch</span><strong id="val-dob-mass">+20% (1.26 kg)</strong></div>
+              <input id="sl-dob-mass" type="range" min="0" max="40" step="5" value="20" />
+            </div>
+            <div class="stat-grid" style="margin-top:0;">
+              <div class="stat-box"><div id="d-est-x" class="stat-val">-2.67 m/s&sup2;</div><div class="stat-lbl">Est. Wind (a<sub>x</sub>)</div></div>
+              <div class="stat-box"><div id="d-est-z" class="stat-val">-1.96 m/s&sup2;</div><div class="stat-lbl">Est. Mass Bias (a<sub>z</sub>)</div></div>
+              <div class="stat-box"><div id="d-err" class="stat-val">0.01 m</div><div class="stat-lbl">Hover Error</div></div>
+              <div class="stat-box"><div id="d-tilt" class="stat-val">15.2&deg;</div><div class="stat-lbl">Compensating Tilt</div></div>
+            </div>
+            <div class="action-row">
+              <button id="btn-dob-toggle" class="action-btn" style="border-color: var(--emerald); background: rgba(16,185,129,0.2); color: #ecfdf5;" onclick="toggleDobEnabled()">DOB Feedforward: ON</button>
+              <button class="action-btn warn" onclick="applyDobPreset('gust')">Wind + Mass Preset</button>
+              <button class="action-btn" onclick="resetDobSim()">Reset Hover</button>
+            </div>
+          </div>
+        </div>
+
         <div class="math-grid">
           <div class="math-card">
             <h4>Latency-Compensated Joseph KF</h4>
             <p>Back-propagates capture state via exact delay Jacobian, gates outliers by Mahalanobis &chi;&sup2;, and boosts Q on maneuvers.</p>
             <div class="eq">H = [I&#8323;, -&Delta;t&middot;I&#8323;],  P = (I-KH)P(I-KH)&#7488; + KRK&#7488;</div>
+          </div>
+          <div class="math-card">
+            <h4>Momentum 3D Disturbance Observer</h4>
+            <p>Cancels realized thrust and gravity algebraically with anti-windup clamping to reject wind gusts and payload mass mismatch.</p>
+            <div class="eq">&acirc; = clamp(z + k&#7496;&middot;v, &plusmn;a&#8344;),  &#380; = -k&#7496;(a&#7504;&#7506;&#7496; + &acirc;)</div>
           </div>
           <div class="math-card">
             <h4>Geometric SE(3) + Desaturation</h4>
@@ -442,6 +481,7 @@
       btn.classList.add('active');
       document.getElementById('lab-vortex').style.display = (mode === 'vortex') ? 'grid' : 'none';
       document.getElementById('lab-kalman').style.display = (mode === 'kalman') ? 'grid' : 'none';
+      document.getElementById('lab-dob').style.display = (mode === 'dob') ? 'grid' : 'none';
     }
 
     // 1. Vortex Potential-Field Simulator (mirrors QuadrotorController::compute_command)
@@ -828,13 +868,292 @@
       kCtx.fillText("Red: Ground Truth  |  Green: Latency-Compensated KF  |  Amber: Rejected Outlier  |  Bars: Adaptive Q", 16, 20);
     }
 
+    // 3. Momentum-Based 3D Disturbance Observer (mirrors DisturbanceObserver3D + QuadrotorController at 200 Hz)
+    const dCanvas = document.getElementById('canvas-dob');
+    const dCtx = dCanvas.getContext('2d');
+    const slDobKd = document.getElementById('sl-dob-kd');
+    const slDobWind = document.getElementById('sl-dob-wind');
+    const slDobMass = document.getElementById('sl-dob-mass');
+
+    function updateDobLabels() {
+      document.getElementById('val-dob-kd').textContent = Number(slDobKd.value).toFixed(2) + " rad/s";
+      const wVal = Number(slDobWind.value);
+      document.getElementById('val-dob-wind').textContent = (wVal >= 0 ? "+" : "") + wVal.toFixed(1) + " N";
+      const mPct = Number(slDobMass.value);
+      const mKg = 1.05 * (1.0 + mPct / 100.0);
+      document.getElementById('val-dob-mass').textContent = "+" + mPct + "% (" + mKg.toFixed(2) + " kg)";
+    }
+    slDobKd.addEventListener('input', updateDobLabels);
+    slDobWind.addEventListener('input', updateDobLabels);
+    slDobMass.addEventListener('input', updateDobLabels);
+
+    const dobSim = {
+      enabled: true,
+      x: 0.0, z: 1.55,
+      vx: 0.0, vz: 0.0,
+      theta: 0.0, omega: 0.0,
+      zObsX: 0.0, zObsZ: 0.0,
+      estX: 0.0, estZ: 0.0,
+      thrustN: 1.05 * 9.81,
+      trail: [],
+      history: []
+    };
+
+    function resetDobSim() {
+      dobSim.x = 0.0; dobSim.z = 1.55;
+      dobSim.vx = 0.0; dobSim.vz = 0.0;
+      dobSim.theta = 0.0; dobSim.omega = 0.0;
+      dobSim.zObsX = 0.0; dobSim.zObsZ = 0.0;
+      dobSim.estX = 0.0; dobSim.estZ = 0.0;
+      dobSim.thrustN = 1.05 * 9.81;
+      dobSim.trail = [];
+      dobSim.history = [];
+    }
+
+    function applyDobPreset(kind) {
+      if (kind === 'gust') {
+        slDobWind.value = -2.8;
+        slDobMass.value = 20;
+        slDobKd.value = 3.5;
+        updateDobLabels();
+        resetDobSim();
+      }
+    }
+
+    function toggleDobEnabled() {
+      dobSim.enabled = !dobSim.enabled;
+      const btn = document.getElementById('btn-dob-toggle');
+      if (dobSim.enabled) {
+        btn.textContent = "DOB Feedforward: ON";
+        btn.style.borderColor = "var(--emerald)";
+        btn.style.background = "rgba(16,185,129,0.2)";
+        btn.style.color = "#ecfdf5";
+      } else {
+        btn.textContent = "DOB Feedforward: OFF";
+        btn.style.borderColor = "rgba(245, 158, 11, 0.55)";
+        btn.style.background = "rgba(245, 158, 11, 0.16)";
+        btn.style.color = "#fde68a";
+      }
+    }
+
+    function stepDobSim() {
+      const dt = 0.005;  // 200 Hz physics & observer substep
+      const mNom = 1.05;
+      const g = 9.81;
+      const kdObs = Number(slDobKd.value);
+      const windFx = Number(slDobWind.value);
+      const mTrue = mNom * (1.0 + Number(slDobMass.value) / 100.0);
+      const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+
+      for (let sub = 0; sub < 6; ++sub) {
+        const rawX = dobSim.zObsX + kdObs * dobSim.vx;
+        const rawZ = dobSim.zObsZ + kdObs * dobSim.vz;
+        dobSim.estX = clamp(rawX, -6.0, 6.0);
+        dobSim.estZ = clamp(rawZ, -5.0, 5.0);
+
+        const ffX = dobSim.enabled ? dobSim.estX : 0.0;
+        const ffZ = dobSim.enabled ? dobSim.estZ : 0.0;
+
+        // Outer-loop SE(3) position/velocity PD + disturbance feedforward
+        const vxCmd = clamp(3.8 * (0.0 - dobSim.x), -4.5, 4.5);
+        let axDes = 2.9 * (vxCmd - dobSim.vx) - ffX;
+        let azDes = Math.max(2.0, 6.5 * (1.55 - dobSim.z) + 4.2 * (0.0 - dobSim.vz) + g - ffZ);
+
+        const maxHoriz = azDes * Math.tan(0.52);
+        axDes = clamp(axDes, -maxHoriz, maxHoriz);
+
+        const thetaDes = Math.atan2(axDes, azDes);
+        const fWorldX = mNom * axDes;
+        const fWorldZ = mNom * azDes;
+        const sinT = Math.sin(dobSim.theta);
+        const cosT = Math.cos(dobSim.theta);
+        const thrustCmd = clamp(fWorldX * sinT + fWorldZ * cosT, 0.8, 30.0);
+        dobSim.thrustN = thrustCmd;
+
+        // Advance Momentum Observer using realized thrust & current attitude
+        const zAnchX = dobSim.estX - kdObs * dobSim.vx;
+        const zAnchZ = dobSim.estZ - kdObs * dobSim.vz;
+        const aModelX = (thrustCmd / mNom) * sinT;
+        const aModelZ = (thrustCmd / mNom) * cosT - g;
+        const alpha = clamp(kdObs * dt, 0.0, 0.5);
+        dobSim.zObsX = zAnchX - (aModelX + dobSim.estX) * alpha;
+        dobSim.zObsZ = zAnchZ - (aModelZ + dobSim.estZ) * alpha;
+
+        // Inner-loop attitude & 2D X-Z rigid-body integration
+        const pitchErr = dobSim.theta - thetaDes;
+        const tauY = -4.2 * pitchErr - 0.65 * dobSim.omega;
+        dobSim.omega += (tauY / 0.0095) * dt;
+        dobSim.theta = clamp(dobSim.theta + dobSim.omega * dt, -0.75, 0.75);
+
+        const axTrue = (thrustCmd * Math.sin(dobSim.theta) + windFx) / mTrue;
+        const azTrue = (thrustCmd * Math.cos(dobSim.theta)) / mTrue - g;
+        dobSim.vx += axTrue * dt;
+        dobSim.vz += azTrue * dt;
+        dobSim.x = clamp(dobSim.x + dobSim.vx * dt, -3.5, 3.5);
+        dobSim.z = clamp(dobSim.z + dobSim.vz * dt, 0.2, 2.9);
+      }
+
+      dobSim.trail.push({ x: dobSim.x, z: dobSim.z });
+      if (dobSim.trail.length > 90) dobSim.trail.shift();
+
+      const err = Math.hypot(dobSim.x, dobSim.z - 1.55);
+      const trueAx = windFx / mNom;
+      dobSim.history.push({ err, estX: dobSim.estX, trueAx, enabled: dobSim.enabled });
+      if (dobSim.history.length > 140) dobSim.history.shift();
+
+      if (activeLab === 'dob') {
+        document.getElementById('d-est-x').textContent = dobSim.estX.toFixed(2) + " m/s²";
+        document.getElementById('d-est-z').textContent = dobSim.estZ.toFixed(2) + " m/s²";
+        document.getElementById('d-err').textContent = err.toFixed(2) + " m";
+        document.getElementById('d-tilt').textContent = (dobSim.theta * 180.0 / Math.PI).toFixed(1) + "°";
+      }
+    }
+
+    function drawDobSim() {
+      const w = dCanvas.width, h = dCanvas.height;
+      dCtx.clearRect(0, 0, w, h);
+
+      const arenaH = 250;
+      const scale = 78;
+      const toPx = (wx, wz) => [w * 0.5 + wx * scale, arenaH - 35 - (wz - 0.3) * scale];
+
+      // Arena grid & ground plane
+      dCtx.strokeStyle = "rgba(148, 163, 184, 0.08)";
+      dCtx.lineWidth = 1;
+      for (let gx = -3; gx <= 3; gx++) {
+        const [px] = toPx(gx, 0);
+        dCtx.beginPath(); dCtx.moveTo(px, 28); dCtx.lineTo(px, arenaH); dCtx.stroke();
+      }
+      const [g0, gy] = toPx(0, 0.25);
+      dCtx.strokeStyle = "rgba(148, 163, 184, 0.25)";
+      dCtx.beginPath(); dCtx.moveTo(16, gy); dCtx.lineTo(w - 16, gy); dCtx.stroke();
+
+      // Target hover crosshair (0, 1.55m)
+      const [tx, ty] = toPx(0, 1.55);
+      dCtx.strokeStyle = "rgba(239, 68, 68, 0.7)";
+      dCtx.setLineDash([4, 4]);
+      dCtx.beginPath(); dCtx.moveTo(tx - 16, ty); dCtx.lineTo(tx + 16, ty); dCtx.stroke();
+      dCtx.beginPath(); dCtx.moveTo(tx, ty - 16); dCtx.lineTo(tx, ty + 16); dCtx.stroke();
+      dCtx.setLineDash([]);
+
+      // Wind vectors in arena
+      const windFx = Number(slDobWind.value);
+      if (Math.abs(windFx) > 0.15) {
+        const dir = Math.sign(windFx);
+        const arrowLen = Math.min(48, Math.abs(windFx) * 14);
+        dCtx.strokeStyle = "rgba(56, 189, 248, 0.35)";
+        dCtx.lineWidth = 1.6;
+        for (let row = 0; row < 3; ++row) {
+          const ay = 65 + row * 56;
+          for (let col = 0; col < 3; ++col) {
+            const ax = 85 + col * 210;
+            dCtx.beginPath();
+            dCtx.moveTo(ax, ay);
+            dCtx.lineTo(ax + dir * arrowLen, ay);
+            dCtx.lineTo(ax + dir * (arrowLen - 6), ay - 4);
+            dCtx.moveTo(ax + dir * arrowLen, ay);
+            dCtx.lineTo(ax + dir * (arrowLen - 6), ay + 4);
+            dCtx.stroke();
+          }
+        }
+      }
+
+      // Drone trail
+      if (dobSim.trail.length > 1) {
+        dCtx.beginPath();
+        dobSim.trail.forEach((pt, idx) => {
+          const [px, py] = toPx(pt.x, pt.z);
+          if (idx === 0) dCtx.moveTo(px, py); else dCtx.lineTo(px, py);
+        });
+        dCtx.strokeStyle = dobSim.enabled ? "rgba(16, 185, 129, 0.65)" : "rgba(245, 158, 11, 0.65)";
+        dCtx.lineWidth = 2;
+        dCtx.stroke();
+      }
+
+      // Quadrotor body (rotated by pitch angle theta)
+      const [ux, uy] = toPx(dobSim.x, dobSim.z);
+      dCtx.save();
+      dCtx.translate(ux, uy);
+      dCtx.rotate(dobSim.theta);
+      // Thrust plumes
+      const plumeH = Math.min(34, dobSim.thrustN * 1.4);
+      dCtx.fillStyle = "rgba(56, 189, 248, 0.38)";
+      dCtx.fillRect(-24, 3, 10, plumeH);
+      dCtx.fillRect(14, 3, 10, plumeH);
+      // Airframe bar + rotors
+      dCtx.strokeStyle = "#e2e8f0";
+      dCtx.lineWidth = 3.5;
+      dCtx.beginPath(); dCtx.moveTo(-24, 0); dCtx.lineTo(24, 0); dCtx.stroke();
+      dCtx.fillStyle = dobSim.enabled ? "#10b981" : "#f59e0b";
+      dCtx.beginPath(); dCtx.arc(0, 0, 7, 0, Math.PI * 2); dCtx.fill();
+      dCtx.fillStyle = "#38bdf8";
+      dCtx.fillRect(-28, -4, 14, 3);
+      dCtx.fillRect(14, -4, 14, 3);
+      dCtx.restore();
+
+      // Bottom strip chart: Hover Error (m) & Estimated vs True Lateral Wind (m/s^2)
+      const chartTop = arenaH + 14;
+      const chartBot = h - 18;
+      dCtx.fillStyle = "rgba(2, 6, 23, 0.6)";
+      dCtx.fillRect(16, chartTop, w - 32, chartBot - chartTop);
+      dCtx.strokeStyle = "rgba(148, 163, 184, 0.18)";
+      dCtx.strokeRect(16, chartTop, w - 32, chartBot - chartTop);
+
+      if (dobSim.history.length > 1) {
+        const toCX = (i) => 20 + (i / 140) * (w - 40);
+        const toErrY = (e) => chartBot - 8 - Math.min(1.0, e / 1.4) * (chartBot - chartTop - 22);
+        const midWindY = (chartTop + chartBot) * 0.52;
+        const toWindY = (a) => midWindY - Math.max(-4.0, Math.min(4.0, a)) * 10.5;
+
+        // True wind accel (dashed sky blue)
+        dCtx.beginPath();
+        dobSim.history.forEach((pt, idx) => {
+          const cx = toCX(idx), cy = toWindY(pt.trueAx);
+          if (idx === 0) dCtx.moveTo(cx, cy); else dCtx.lineTo(cx, cy);
+        });
+        dCtx.strokeStyle = "rgba(56, 189, 248, 0.75)";
+        dCtx.setLineDash([4, 3]);
+        dCtx.lineWidth = 1.6;
+        dCtx.stroke();
+        dCtx.setLineDash([]);
+
+        // Estimated wind accel (a_hat_x converges to trueAx = F_wind / m_nom)
+        dCtx.beginPath();
+        dobSim.history.forEach((pt, idx) => {
+          const cx = toCX(idx), cy = toWindY(pt.estX);
+          if (idx === 0) dCtx.moveTo(cx, cy); else dCtx.lineTo(cx, cy);
+        });
+        dCtx.strokeStyle = "#38bdf8";
+        dCtx.lineWidth = 2.0;
+        dCtx.stroke();
+
+        // Hover position error
+        dCtx.beginPath();
+        dobSim.history.forEach((pt, idx) => {
+          const cx = toCX(idx), cy = toErrY(pt.err);
+          if (idx === 0) dCtx.moveTo(cx, cy); else dCtx.lineTo(cx, cy);
+        });
+        dCtx.strokeStyle = dobSim.enabled ? "#10b981" : "#f59e0b";
+        dCtx.lineWidth = 2.4;
+        dCtx.stroke();
+      }
+
+      dCtx.fillStyle = "#94a3b8";
+      dCtx.font = "11px ui-monospace, monospace";
+      dCtx.fillText("Crosshair: Hover Setpoint (1.55m)  |  Green/Amber: Hover Error  |  Blue: Observed vs True Wind", 16, 20);
+    }
+
+    updateDobLabels();
     resetVortexSim('collinear');
     resetKalmanSim();
+    resetDobSim();
     setInterval(() => {
       stepVortexSim(0.03);
       stepKalmanSim(0.033);
+      stepDobSim();
       if (activeLab === 'vortex') drawVortexSim();
-      else drawKalmanSim();
+      else if (activeLab === 'kalman') drawKalmanSim();
+      else drawDobSim();
     }, 33);
   </script>
 </body>
