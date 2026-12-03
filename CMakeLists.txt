@@ -183,6 +183,10 @@ add_executable(test_control_telemetry tests/test_control_telemetry.cpp)
 target_link_libraries(test_control_telemetry PRIVATE aegis_core)
 add_test(NAME ControlTelemetryAndClosedLoopTest COMMAND test_control_telemetry)
 
+add_executable(test_realtime_invariants tests/test_realtime_invariants.cpp)
+target_link_libraries(test_realtime_invariants PRIVATE aegis_core)
+add_test(NAME RealtimeFlightLoopInvariantsTest COMMAND test_realtime_invariants)
+
 add_executable(test_letterbox_decode tests/test_letterbox_decode.cpp)
 target_link_libraries(test_letterbox_decode PRIVATE aegis_core)
 add_test(NAME LetterboxAndDecodeParityTest COMMAND test_letterbox_decode)
