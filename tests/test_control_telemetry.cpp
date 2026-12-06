@@ -473,6 +473,184 @@ void test_rover_symmetry_and_closed_loop() {
     AEGIS_REQUIRE(std::abs(rover_with_avoid[1] - cfg.standoff_distance_m) < 0.35);
 }
 
+void test_rover_predictive_pursuit_vortex_and_cornering() {
+    control::AckermannRoverController::Config cfg{};
+    control::AckermannRoverController rover_ctrl(cfg);
+
+    // 1. Non-finite state or target velocity safely zeroes actuator outputs
+    {
+        core::DroneState bad_rover{};
+        bad_rover.pos = {std::numeric_limits<double>::quiet_NaN(), 0.0, 0.14};
+        bad_rover.quat = {1.0, 0.0, 0.0, 0.0};
+        core::TargetEstimate3D target{};
+        target.pos_world = {3.0, 0.0, 0.32};
+        target.valid = true;
+        double clr = 0.0;
+        const auto bad_cmd = rover_ctrl.compute_command(bad_rover, target, nullptr, 0, clr);
+        AEGIS_REQUIRE(std::abs(clr - 99.0) < 1e-9);
+        for (double v : bad_cmd.motor_thrusts_n) {
+            AEGIS_REQUIRE(v == 0.0);
+        }
+    }
+
+    // 2. Centripetal cornering speed limit brakes when high speed meets tight turning curvature
+    {
+        core::DroneState fast_rover{};
+        fast_rover.pos = {0.0, 0.0, 0.14};
+        fast_rover.vel = {2.2, 0.0, 0.0};
+        fast_rover.quat = {1.0, 0.0, 0.0, 0.0};
+
+        core::TargetEstimate3D sharp_left_target{};
+        sharp_left_target.pos_world = {-0.2, 3.7, 0.32};  // Tight turn at dist=3.705 m (> standoff)
+        sharp_left_target.valid = true;
+
+        control::AckermannRoverController::Config no_lat_cfg = cfg;
+        no_lat_cfg.max_lateral_accel_mps2 = 0.0;
+        control::AckermannRoverController no_lat_ctrl(no_lat_cfg);
+
+        double clr = 0.0;
+        const auto uncap_cmd = no_lat_ctrl.compute_command(fast_rover, sharp_left_target, nullptr, 0, clr);
+        const auto corner_cmd = rover_ctrl.compute_command(fast_rover, sharp_left_target, nullptr, 0, clr);
+        AEGIS_REQUIRE(corner_cmd.motor_thrusts_n[0] > 0.55);
+        // Without centripetal limit, desired_speed (~2.60 m/s) > 2.2 m/s -> positive drive torque
+        AEGIS_REQUIRE(uncap_cmd.motor_thrusts_n[2] > 0.0 && uncap_cmd.motor_thrusts_n[3] > 0.0);
+        // With centripetal limit (~1.19 m/s at full lock) < 2.2 m/s -> negative braking torque
+        AEGIS_REQUIRE(corner_cmd.motor_thrusts_n[2] < 0.0 && corner_cmd.motor_thrusts_n[3] < 0.0);
+    }
+
+    // 3. Collinear obstacle saddle-point escape: obstacle dead ahead along (0,0) -> (5.5,0)
+    {
+        control::AckermannRoverController::Config no_vortex_cfg = cfg;
+        no_vortex_cfg.obstacle_vortex_ratio = 0.0;
+        control::AckermannRoverController no_vortex_ctrl(no_vortex_cfg);
+
+        core::DroneState r0{};
+        r0.pos = {0.0, 0.0, 0.14};
+        r0.quat = {1.0, 0.0, 0.0, 0.0};
+        const control::ObstacleCylinder ahead_obs{1.2, 0.0, 0.30};
+        core::TargetEstimate3D ahead_tgt{};
+        ahead_tgt.pos_world = {4.5, 0.0, 0.32};
+        ahead_tgt.valid = true;
+
+        double clr0 = 0.0;
+        const auto flat_cmd = no_vortex_ctrl.compute_command(r0, ahead_tgt, &ahead_obs, 1, clr0);
+        const auto vortex_cmd = rover_ctrl.compute_command(r0, ahead_tgt, &ahead_obs, 1, clr0);
+        AEGIS_REQUIRE(clr0 < 0.8);
+        AEGIS_REQUIRE(std::abs(flat_cmd.motor_thrusts_n[0]) < 1e-9);   // Stuck on collinear axis
+        AEGIS_REQUIRE(std::abs(vortex_cmd.motor_thrusts_n[0]) > 0.10);  // Vortex immediately steers clear
+    }
+
+    auto run_collinear_obstacle = [&](double vortex_ratio) {
+        control::AckermannRoverController::Config c = cfg;
+        c.obstacle_vortex_ratio = vortex_ratio;
+        control::AckermannRoverController ctrl(c);
+
+        core::DroneState r_sim{};
+        r_sim.pos = {0.0, 0.0, 0.14};
+        double yaw = 0.0;
+        double speed = 0.0;
+        const control::ObstacleCylinder dead_ahead{2.0, 0.0, 0.30};
+        core::TargetEstimate3D r_target{};
+        r_target.pos_world = {5.5, 0.0, 0.32};
+        r_target.valid = true;
+
+        constexpr double dt = 0.01;
+        double min_clr = 99.0;
+        double lat_offset_early = 0.0;
+        for (int step = 0; step < 650; ++step) {
+            r_sim.quat = quat_from_euler_zyx(0.0, 0.0, yaw);
+            r_sim.vel = {speed * std::cos(yaw), speed * std::sin(yaw), 0.0};
+            double step_clr = 0.0;
+            const auto u = ctrl.compute_command(r_sim, r_target, &dead_ahead, 1, step_clr);
+            const double true_clr =
+                std::hypot(r_sim.pos.x - dead_ahead.x, r_sim.pos.y - dead_ahead.y) - dead_ahead.radius - 0.16;
+            min_clr = std::min(min_clr, true_clr);
+            if (r_sim.pos.x < 0.95) {
+                lat_offset_early = std::max(lat_offset_early, std::abs(r_sim.pos.y));
+            }
+
+            const double steer_mid = 0.5 * (u.motor_thrusts_n[0] + u.motor_thrusts_n[1]);
+            const double avg_torque = 0.5 * (u.motor_thrusts_n[2] + u.motor_thrusts_n[3]);
+            const double accel = (avg_torque / cfg.wheel_radius_m) * 0.08 - 0.8 * speed;
+            speed = std::clamp(speed + accel * dt, -1.5, cfg.max_speed_mps);
+            yaw += (speed / cfg.wheelbase_m) * std::tan(steer_mid) * dt;
+            r_sim.pos.x += speed * std::cos(yaw) * dt;
+            r_sim.pos.y += speed * std::sin(yaw) * dt;
+        }
+        return std::array<double, 3>{min_clr, (r_target.pos_world - r_sim.pos).norm_xy(), lat_offset_early};
+    };
+
+    const auto no_vortex = run_collinear_obstacle(0.0);
+    const auto with_vortex = run_collinear_obstacle(cfg.obstacle_vortex_ratio);
+    if (no_vortex[2] >= 1e-6 || with_vortex[0] <= 0.08 || with_vortex[2] <= 0.01 ||
+        std::abs(with_vortex[1] - cfg.standoff_distance_m) >= 0.35) {
+        std::cerr << "Collinear rover no_vortex=(clr=" << no_vortex[0] << ", lat_early=" << no_vortex[2]
+                  << ") with_vortex=(clr=" << with_vortex[0] << ", dist=" << with_vortex[1]
+                  << ", lat_early=" << with_vortex[2] << ")\n";
+    }
+    AEGIS_REQUIRE(no_vortex[2] < 1e-6);      // Without vortex, stays locked at y=0 prior to x=0.95m
+    AEGIS_REQUIRE(with_vortex[2] > 0.01);    // Tangential vortex breaks symmetry early before x=0.95m
+    AEGIS_REQUIRE(with_vortex[0] > 0.08);    // Clears collinear obstacle with safety margin
+    AEGIS_REQUIRE(std::abs(with_vortex[1] - cfg.standoff_distance_m) < 0.35);
+
+    // 4. Predictive velocity-lead + LOS feedforward on MuJoCo S-curve slalom target
+    auto run_slalom_pursuit = [&](bool enable_predictive) {
+        control::AckermannRoverController::Config c = cfg;
+        if (!enable_predictive) {
+            c.vel_ff_gain = 0.0;
+            c.max_lead_time_s = 0.0;
+        }
+        control::AckermannRoverController ctrl(c);
+
+        core::DroneState r_sim{};
+        r_sim.pos = {0.0, 0.0, 0.14};
+        double yaw = 0.0;
+        double speed = 0.0;
+
+        constexpr double dt = 0.01;
+        double sq_standoff_err = 0.0;
+        int ss_count = 0;
+
+        for (int step = 0; step < 800; ++step) {
+            const double t = static_cast<double>(step) * dt;
+            core::TargetEstimate3D tgt{};
+            tgt.pos_world = {2.5 + 1.15 * t, 0.85 * std::sin(0.75 * t), 0.32};
+            tgt.vel_world = {1.15, 0.85 * 0.75 * std::cos(0.75 * t), 0.0};
+            tgt.valid = true;
+
+            r_sim.quat = quat_from_euler_zyx(0.0, 0.0, yaw);
+            r_sim.vel = {speed * std::cos(yaw), speed * std::sin(yaw), 0.0};
+            double step_clr = 0.0;
+            const auto u = ctrl.compute_command(r_sim, tgt, nullptr, 0, step_clr);
+
+            if (step >= 350) {  // Steady-state tracking window (3.5s - 8.0s)
+                const double standoff_err = (tgt.pos_world - r_sim.pos).norm_xy() - cfg.standoff_distance_m;
+                sq_standoff_err += standoff_err * standoff_err;
+                ++ss_count;
+            }
+
+            const double steer_mid = 0.5 * (u.motor_thrusts_n[0] + u.motor_thrusts_n[1]);
+            const double avg_torque = 0.5 * (u.motor_thrusts_n[2] + u.motor_thrusts_n[3]);
+            const double accel = (avg_torque / cfg.wheel_radius_m) * 0.08 - 0.8 * speed;
+            speed = std::clamp(speed + accel * dt, -1.5, cfg.max_speed_mps);
+            yaw += (speed / cfg.wheelbase_m) * std::tan(steer_mid) * dt;
+            r_sim.pos.x += speed * std::cos(yaw) * dt;
+            r_sim.pos.y += speed * std::sin(yaw) * dt;
+        }
+        return std::sqrt(sq_standoff_err / static_cast<double>(ss_count));
+    };
+
+    const double baseline_rmse = run_slalom_pursuit(false);
+    const double predictive_rmse = run_slalom_pursuit(true);
+    if (predictive_rmse >= 0.20 || predictive_rmse >= baseline_rmse * 0.35) {
+        std::cerr << "Slalom standoff RMSE baseline=" << baseline_rmse
+                  << " predictive=" << predictive_rmse << "\n";
+    }
+    AEGIS_REQUIRE(baseline_rmse > 0.45);
+    AEGIS_REQUIRE(predictive_rmse < 0.20);
+    AEGIS_REQUIRE(predictive_rmse < baseline_rmse * 0.35);
+}
+
 void test_disturbance_observer_and_wind_rejection() {
     control::QuadrotorController::Config ctrl_cfg{};
     control::QuadrotorController ctrl(ctrl_cfg);
@@ -670,6 +848,7 @@ int main() {
     test_kalman_latency_and_long_horizon_stability();
     test_quadrotor_invariants_and_closed_loop();
     test_rover_symmetry_and_closed_loop();
+    test_rover_predictive_pursuit_vortex_and_cornering();
     test_disturbance_observer_and_wind_rejection();
     benchmark_realtime_control_pipeline();
     return 0;
