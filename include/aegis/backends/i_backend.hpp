@@ -114,13 +114,15 @@ public:
             };
         }
 
-        is_exact_2x_box_ = detect_exact_2x_box(row_stride, kInv255);
+        is_identity_copy_ = detect_identity_copy();
+        is_exact_2x_box_ = !is_identity_copy_ && detect_exact_2x_box(row_stride, kInv255);
         configured_ = true;
     }
 
     [[nodiscard]] const LetterboxMeta& meta() const noexcept { return meta_; }
     [[nodiscard]] bool is_configured() const noexcept { return configured_; }
     [[nodiscard]] bool is_exact_2x_box() const noexcept { return is_exact_2x_box_; }
+    [[nodiscard]] bool is_identity_copy() const noexcept { return is_identity_copy_; }
 
     void execute(const uint8_t* src_rgb_hwc, float* dst_nchw) const noexcept {
         if (!configured_) {
@@ -182,7 +184,9 @@ public:
             float* dst_g = ch_g + row_off + dx_begin_;
             float* dst_b = ch_b + row_off + dx_begin_;
 
-            if (is_exact_2x_box_) {
+            if (is_identity_copy_) {
+                execute_row_identity(row0, active_w, dst_r, dst_g, dst_b);
+            } else if (is_exact_2x_box_) {
                 execute_row_2x_box(row0, row1, active_w, dst_r, dst_g, dst_b);
             } else {
                 execute_row_bilinear(
@@ -199,6 +203,48 @@ private:
         float wy0_norm;
         float wy1_norm;
     };
+
+    [[nodiscard]] bool detect_identity_copy() const noexcept {
+        return dx_begin_ == 0 && dx_end_ == meta_.dst_w &&
+               dy_begin_ == 0 && dy_end_ == meta_.dst_h &&
+               meta_.src_w == meta_.dst_w && meta_.src_h == meta_.dst_h &&
+               meta_.pad_x == 0 && meta_.pad_y == 0 &&
+               std::abs(meta_.scale - 1.0f) < 1e-6f;
+    }
+
+    static void execute_row_identity(
+        const uint8_t* row,
+        int active_w,
+        float* dst_r,
+        float* dst_g,
+        float* dst_b) noexcept {
+
+        constexpr float kInv255 = 1.0f / 255.0f;
+        int i = 0;
+#if defined(__ARM_NEON) || defined(__aarch64__)
+        const float32x4_t v_inv255 = vdupq_n_f32(kInv255);
+        auto store_channel = [&](uint8x16_t ch_u8, float* dst) noexcept {
+            const uint16x8_t lo16 = vmovl_u8(vget_low_u8(ch_u8));
+            const uint16x8_t hi16 = vmovl_u8(vget_high_u8(ch_u8));
+            vst1q_f32(dst + i + 0,  vmulq_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(lo16))), v_inv255));
+            vst1q_f32(dst + i + 4,  vmulq_f32(vcvtq_f32_u32(vmovl_u16(vget_high_u16(lo16))), v_inv255));
+            vst1q_f32(dst + i + 8,  vmulq_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(hi16))), v_inv255));
+            vst1q_f32(dst + i + 12, vmulq_f32(vcvtq_f32_u32(vmovl_u16(vget_high_u16(hi16))), v_inv255));
+        };
+        for (; i + 16 <= active_w; i += 16) {
+            const uint8x16x3_t rgb = vld3q_u8(row + static_cast<std::size_t>(i) * 3u);
+            store_channel(rgb.val[0], dst_r);
+            store_channel(rgb.val[1], dst_g);
+            store_channel(rgb.val[2], dst_b);
+        }
+#endif
+        for (; i < active_w; ++i) {
+            const uint8_t* p = row + static_cast<std::size_t>(i) * 3u;
+            dst_r[i] = static_cast<float>(p[0]) * kInv255;
+            dst_g[i] = static_cast<float>(p[1]) * kInv255;
+            dst_b[i] = static_cast<float>(p[2]) * kInv255;
+        }
+    }
 
     [[nodiscard]] bool detect_exact_2x_box(std::size_t row_stride, float inv_255) const noexcept {
         const int active_w = dx_end_ - dx_begin_;
@@ -380,6 +426,7 @@ private:
     int dy_begin_{0};
     int dy_end_{0};
     bool configured_{false};
+    bool is_identity_copy_{false};
     bool is_exact_2x_box_{false};
     std::vector<uint32_t> x_off0_{};
     std::vector<uint32_t> x_off1_{};
@@ -479,6 +526,12 @@ inline void cpu_preprocess_letterbox_nchw(
     const LetterboxMeta& meta,
     float conf_threshold = 0.40f) noexcept {
 
+    core::Detection2D det{};
+    if (!output_tensor || grid_h <= 0 || grid_w <= 0 || meta.scale <= 0.0f ||
+        meta.src_w <= 0 || meta.src_h <= 0 || meta.dst_w <= 0 || meta.dst_h <= 0) {
+        return det;
+    }
+
     const int cells = grid_h * grid_w;
     const float* ch_logit = output_tensor;
     const float* ch_dx    = output_tensor + cells;
@@ -488,14 +541,44 @@ inline void cpu_preprocess_letterbox_nchw(
 
     int best_idx = -1;
     float best_logit = -1e9f;
-    for (int i = 0; i < cells; ++i) {
+    int i = 0;
+#if defined(__ARM_NEON) || defined(__aarch64__)
+    if (cells >= 4) {
+        static constexpr uint32_t kInitIdx[4] = {0u, 1u, 2u, 3u};
+        const uint32x4_t v_step = vdupq_n_u32(4u);
+        uint32x4_t v_cur_idx = vld1q_u32(kInitIdx);
+        float32x4_t v_best_val = vdupq_n_f32(-1e9f);
+        uint32x4_t v_best_idx = vdupq_n_u32(0xffffffffu);
+        for (; i + 4 <= cells; i += 4) {
+            const float32x4_t vals = vld1q_f32(ch_logit + i);
+            const uint32x4_t gt_mask = vcgtq_f32(vals, v_best_val);
+            v_best_val = vbslq_f32(gt_mask, vals, v_best_val);
+            v_best_idx = vbslq_u32(gt_mask, v_cur_idx, v_best_idx);
+            v_cur_idx = vaddq_u32(v_cur_idx, v_step);
+        }
+        alignas(16) float lane_vals[4]{};
+        alignas(16) uint32_t lane_idxs[4]{};
+        vst1q_f32(lane_vals, v_best_val);
+        vst1q_u32(lane_idxs, v_best_idx);
+        for (int lane = 0; lane < 4; ++lane) {
+            if (lane_idxs[lane] != 0xffffffffu) {
+                const int idx_i = static_cast<int>(lane_idxs[lane]);
+                if (lane_vals[lane] > best_logit ||
+                    (lane_vals[lane] == best_logit && (best_idx < 0 || idx_i < best_idx))) {
+                    best_logit = lane_vals[lane];
+                    best_idx = idx_i;
+                }
+            }
+        }
+    }
+#endif
+    for (; i < cells; ++i) {
         if (ch_logit[i] > best_logit) {
             best_logit = ch_logit[i];
             best_idx = i;
         }
     }
 
-    core::Detection2D det{};
     if (best_idx < 0) {
         return det;
     }

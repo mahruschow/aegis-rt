@@ -6,6 +6,7 @@
 #include <cassert>
 #include <cmath>
 #include <iostream>
+#include <limits>
 #include <random>
 #include <vector>
 
@@ -79,7 +80,33 @@ int main() {
     assert(std::abs(det.width_px - kTrueW) < 1e-2f);
     assert(std::abs(det.height_px - kTrueH) < 1e-2f);
 
-    // 4. Verify Quat 90-deg yaw rotation (+X body -> +Y world)
+    // 4. Verify decode_anchor_free_grid edge cases: null/invalid guards, NaN immunity, and tie-breaking across non-4x grid (19x19)
+    {
+        const auto bad = backends::decode_anchor_free_grid(nullptr, 20, 20, meta);
+        assert(!bad.valid);
+        const auto bad_grid = backends::decode_anchor_free_grid(grid_out.data(), 0, 20, meta);
+        assert(!bad_grid.valid);
+
+        constexpr int kGrid19 = 19;
+        constexpr int kCells19 = kGrid19 * kGrid19;  // 361 = 90*4 + 1 (exercises NEON + scalar tail)
+        std::vector<float> grid19(5 * kCells19, -10.0f);
+        // Place NaN at cell 12 and equal max logits at cell 360 (tail) and cell 7 (earlier)
+        grid19[0 * kCells19 + 12] = std::numeric_limits<float>::quiet_NaN();
+        grid19[0 * kCells19 + 7] = logit(0.88f);
+        grid19[0 * kCells19 + 360] = logit(0.88f);  // Exact tie in tail must NOT override earlier cell 7
+        grid19[1 * kCells19 + 7] = 0.0f;
+        grid19[2 * kCells19 + 7] = 0.0f;
+        grid19[3 * kCells19 + 7] = logit(0.25f);
+        grid19[4 * kCells19 + 7] = logit(0.25f);
+
+        const auto det_tie = backends::decode_anchor_free_grid(grid19.data(), kGrid19, kGrid19, meta);
+        assert(det_tie.valid);
+        const float stride19 = 320.0f / 19.0f;
+        const float exp_cx = ((7.0f + 0.5f) * stride19 - static_cast<float>(meta.pad_x)) / meta.scale;
+        assert(std::abs(det_tie.cx_px - exp_cx) < 1e-4f);
+    }
+
+    // 5. Verify Quat 90-deg yaw rotation (+X body -> +Y world)
     const double half_pi4 = 3.14159265358979323846 / 4.0;
     const core::Quat q_yaw90{std::cos(half_pi4), 0.0, 0.0, std::sin(half_pi4)};
     const core::Vec3 rotated = q_yaw90.rotate_body_to_world({1.0, 0.0, 0.0});
@@ -89,15 +116,15 @@ int main() {
     // 5. Verify CpuPreprocessPlan matches golden cpu_preprocess_letterbox_nchw (<1e-5) across aspect ratios
     std::mt19937 rng(1337);
     std::uniform_int_distribution<int> pix_dist(0, 255);
-    struct Case { int sw, sh, dw, dh; bool expect_2x_box; };
+    struct Case { int sw, sh, dw, dh; bool expect_2x_box; bool expect_identity; };
     const Case cases[] = {
-        {640, 480, 320, 320, true},    // Landscape 4:3 -> exact 2:1 box downsample
-        {480, 640, 320, 320, true},    // Portrait 3:4 -> exact 2:1 box downsample with pillarbox
-        {480, 640, 300, 300, false},   // Portrait 3:4 -> non-2x general bilinear with pillarbox
-        {1280, 720, 416, 416, false},  // Non-integer 16:9 downsample (general bilinear)
-        {320, 320, 320, 320, false},   // 1:1 identity geometry
-        {642, 480, 321, 321, true},    // Odd width -> exercises 2x box NEON + scalar tail
-        {333, 251, 223, 223, false},   // Prime dimensions -> exercises general NEON + scalar tail
+        {640, 480, 320, 320, true, false},    // Landscape 4:3 -> exact 2:1 box downsample
+        {480, 640, 320, 320, true, false},    // Portrait 3:4 -> exact 2:1 box downsample with pillarbox
+        {480, 640, 300, 300, false, false},   // Portrait 3:4 -> non-2x general bilinear with pillarbox
+        {1280, 720, 416, 416, false, false},  // Non-integer 16:9 downsample (general bilinear)
+        {320, 320, 320, 320, false, true},    // 1:1 identity geometry -> NEON planar copy fast path
+        {642, 480, 321, 321, true, false},    // Odd width -> exercises 2x box NEON + scalar tail
+        {333, 251, 223, 223, false, false},   // Prime dimensions -> exercises general NEON + scalar tail
     };
 
     float worst_diff = 0.0f;
@@ -114,6 +141,7 @@ int main() {
         backends::cpu_preprocess_letterbox_nchw(img.data(), m, ref_buf.data());
         backends::CpuPreprocessPlan plan(c.sw, c.sh, c.dw, c.dh);
         assert(plan.is_exact_2x_box() == c.expect_2x_box);
+        assert(plan.is_identity_copy() == c.expect_identity);
         plan.execute(img.data(), plan_buf.data());
 
         for (std::size_t i = 0; i < out_floats; ++i) {
@@ -145,10 +173,22 @@ int main() {
 
         const double ref_us = static_cast<double>(t_ref1 - t_ref0) / (1000.0 * kIters);
         const double lut_us = static_cast<double>(t_lut1 - t_lut0) / (1000.0 * kIters);
+
+        // Microbenchmark 1:1 identity NEON planar copy fast-path (320x320 -> 320x320)
+        std::vector<uint8_t> id_rgb(320 * 320 * 3, 211);
+        backends::CpuPreprocessPlan id_plan(320, 320, 320, 320);
+        const uint64_t t_id0 = core::now_ns();
+        for (int i = 0; i < kIters; ++i) {
+            id_plan.execute(id_rgb.data(), bench_out.data());
+        }
+        const uint64_t t_id1 = core::now_ns();
+        const double id_us = static_cast<double>(t_id1 - t_id0) / (1000.0 * kIters);
+
         std::cout << "[PASS] test_letterbox_decode: NCHW pad/norm verified, bbox err="
                   << std::hypot(det.cx_px - kTrueCx, det.cy_px - kTrueCy)
                   << " px, LUT max_diff=" << worst_diff
-                  << ", ref=" << ref_us << " us vs LUT=" << lut_us << " us.\n";
+                  << ", ref=" << ref_us << " us vs LUT=" << lut_us
+                  << " us, identity_1x=" << id_us << " us.\n";
     }
     return 0;
 }
