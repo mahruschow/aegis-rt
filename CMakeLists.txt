@@ -187,6 +187,10 @@ add_executable(test_realtime_invariants tests/test_realtime_invariants.cpp)
 target_link_libraries(test_realtime_invariants PRIVATE aegis_core)
 add_test(NAME RealtimeFlightLoopInvariantsTest COMMAND test_realtime_invariants)
 
+add_executable(test_estimation_and_benchmarks tests/test_estimation_and_benchmarks.cpp)
+target_link_libraries(test_estimation_and_benchmarks PRIVATE aegis_core)
+add_test(NAME EstimationNumericalAndMicrobenchTest COMMAND test_estimation_and_benchmarks)
+
 add_executable(test_letterbox_decode tests/test_letterbox_decode.cpp)
 target_link_libraries(test_letterbox_decode PRIVATE aegis_core)
 add_test(NAME LetterboxAndDecodeParityTest COMMAND test_letterbox_decode)

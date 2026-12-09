@@ -101,9 +101,51 @@ void verify_backend(aegis::backends::OrtBackend& backend, const std::string& lab
               << st.mean_decode_us() << " us.\n";
 }
 
+void verify_stats_ring_wraparound() {
+    aegis::backends::OrtBackend::Stats st{};
+    assert(st.inference_percentiles().sample_count == 0);
+    assert(st.preprocess_percentiles().sample_count == 0);
+
+    // Fill window with 512 high-latency warmup outliers [1000..1511] us
+    constexpr std::size_t kWin = aegis::backends::OrtBackend::Stats::kLatencyWindowSize;
+    for (std::size_t i = 0; i < kWin; ++i) {
+        st.record_sample(500.0 + static_cast<double>(i),
+                         1000.0 + static_cast<double>(i),
+                         5.0);
+    }
+    const auto warm_pct = st.inference_percentiles();
+    assert(warm_pct.sample_count == kWin);
+    assert(std::abs(warm_pct.min_us - 1000.0) < 1e-9);
+    assert(std::abs(warm_pct.max_us - 1511.0) < 1e-9);
+
+    // Overwrite entire ring buffer with 512 steady-state samples [10..521] us
+    for (std::size_t i = 0; i < kWin; ++i) {
+        st.record_sample(1.0 + static_cast<double>(i),
+                         10.0 + static_cast<double>(i),
+                         2.0);
+    }
+    assert(st.inference_count == 2 * kWin);
+    const auto steady_inf = st.inference_percentiles();
+    const auto steady_pre = st.preprocess_percentiles();
+    assert(steady_inf.sample_count == kWin);
+    assert(std::abs(steady_inf.min_us - 10.0) < 1e-9);
+    assert(std::abs(steady_inf.max_us - 521.0) < 1e-9);
+    assert(std::abs(steady_inf.mean_us - 265.5) < 1e-9);
+    assert(std::abs(steady_inf.p50_us - 265.5) < 1e-9);
+    assert(std::abs(steady_pre.min_us - 1.0) < 1e-9);
+    assert(std::abs(steady_pre.max_us - 512.0) < 1e-9);
+    assert(steady_inf.min_us <= steady_inf.p50_us && steady_inf.p50_us <= steady_inf.p95_us);
+    assert(steady_inf.p95_us <= steady_inf.p99_us && steady_inf.p99_us <= steady_inf.max_us);
+
+    std::cout << "[PASS] test_ort_backend (stats_ring_wraparound): "
+              << "512-sample eviction & exact percentiles verified.\n";
+}
+
 }  // namespace
 
 int main() {
+    verify_stats_ring_wraparound();
+
     const std::string onnx_path = resolve_onnx_path();
     if (onnx_path.empty()) {
         std::cout << "[SKIP] test_ort_backend: aegis_detector.onnx not present on disk.\n";
