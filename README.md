@@ -43,7 +43,7 @@ Most robotics and computer-vision demos run Python scripts on pre-recorded video
     <td align="center" width="50%">
       <img src="docs/media/rover_pursuit.gif" alt="4-Wheel Ackermann Rover Autonomous Pursuit" width="100%" /><br />
       <strong>4-Wheel Ackermann UGV (<code>--vehicle rover</code>)</strong><br />
-      <sub>Exact inner/outer Ackermann steering + Pure-Pursuit + torque vectoring<br /><strong>1.04 ms p50</strong> · <strong>929 Hz</strong> · <strong>0.057 m 3D RMSE</strong></sub>
+      <sub>Velocity-lead Pure-Pursuit + vortex avoidance + centripetal cornering &amp; torque vectoring<br /><strong>1.04 ms p50</strong> · <strong>929 Hz</strong> · <strong>0.057 m 3D RMSE</strong></sub>
     </td>
   </tr>
 </table>
@@ -121,8 +121,8 @@ Instead of running OpenCV `cv::resize` + `cv::cvtColor` + `float32` conversion o
 1. **4x PCIe Bandwidth Reduction (GPU Path):** Transfers compact raw `uint8_t` camera pixels via pinned DMA host memory (`cudaMallocHost`).
 2. **Jetson Orin Unified Memory (`--jetson-zerocopy`):** Uses `cudaHostAllocMapped` so CPU camera capture and GPU CUDA threads address the **exact same physical LPDDR5 memory** with **0 bytes copied**.
 3. **Coalesced Planar Writes (`preprocess.cu`):** A single 2D thread block `(16, 16)` computes pixel-center-aligned aspect-preserving letterbox bounds, sub-pixel bilinear interpolation via `__ldg()` read-only cache loads, `[0, 1]` normalization, and coalesced planar `CHW` global writes directly into TensorRT's bound input pointer (`< 1e-5` max diff vs. golden CPU reference).
-4. **Separable 1D Bilinear LUT + ARM NEON SIMD (`CpuPreprocessPlan`):** On CPU and Apple CoreML/ANE targets, `CpuPreprocessPlan` hoists coordinate mapping into Structure-of-Arrays (SoA) 1D lookup tables, folds `1/255` scaling into vertical weights, and dispatches to ARM NEON intrinsics (`vld3q_u8` + `vpaddlq_u8` 8-pixel `2x2` box-downsample fast path when `is_exact_2x_box()` detects an exact 2:1 reduction such as `640x480 -> 320x240`, plus a 4-pixel NEON general bilinear path).
-5. **Zero-Alloc ORT Binding &amp; Chrome-Trace Profiling (`OrtBackend`):** Pre-binds persistent `Ort::Value` input/output tensors in the constructor, enables denormal-as-zero (`session.set_denormal_as_zero`) and intra-op thread spinning, tracks allocation-free `Stats` (count, mean/min/max preprocess, inference, and decode microseconds), and supports Chrome-trace JSON export via `Options::enable_profiling` and `end_profiling()`.
+4. **Separable 1D Bilinear LUT + ARM NEON SIMD (`CpuPreprocessPlan` &amp; `decode_anchor_free_grid`):** On CPU and Apple CoreML/ANE targets, `CpuPreprocessPlan` hoists coordinate mapping into Structure-of-Arrays (SoA) 1D lookup tables, folds `1/255` scaling into vertical weights, and dispatches to ARM NEON intrinsics: a 16-pixel `vld3q_u8` identity-copy fast path (`is_identity_copy()`), an 8-pixel `vld3q_u8` + `vpaddlq_u8` `2x2` box-downsample fast path (`is_exact_2x_box()`, e.g. `640x480 -> 320x240`), a 4-pixel NEON general bilinear path, and a NEON-accelerated grid argmax decoder.
+5. **Zero-Alloc ORT `IoBinding`, Rolling Percentiles &amp; Hotspot Profiler (`OrtBackend`):** Pre-binds persistent `Ort::Value` tensors via `Ort::IoBinding` in the constructor, enables denormal-as-zero (`session.set_denormal_as_zero`) and intra-op thread spinning, tracks allocation-free `Stats` with a 512-sample rolling ring buffer for `p50`/`p95`/`p99` preprocess and inference latency, and parses Chrome-trace JSON into per-operator hotspots &amp; EP offload % via `end_profiling_report()`.
 
 </details>
 
@@ -144,7 +144,9 @@ Instead of running OpenCV `cv::resize` + `cv::cvtColor` + `float32` conversion o
   * **Geometric $SO(3)$ Attitude Control + Disturbance Feedforward:** Cancels $-\hat{a}_{\text{ext}}$ in the outer-loop acceleration command and tracks standoff pursuit setpoints using $e_R = \frac{1}{2}(R_d^T R - R^T R_d)^\vee$ and body-rate damping.
   * **Vortex Potential-Field Avoidance:** Combines radial obstacle repulsion with a tangential vortex curl (`obstacle_vortex_ratio = 0.55`) when approaching collinear obstacles to break saddle-point local minima.
   * **Priority-Preserving Rotor Desaturation:** Scales roll/pitch differential only if exceeding half actuator span, shifts collective thrust within `[0.2, 7.5] N` headroom to preserve roll/pitch authority, and clips yaw differential within remaining motor headroom.
-* **4-Wheel Ackermann UGV (`rover_controller.cpp`):** Pure-Pursuit lookahead curvature $\kappa = 2 y_b / L_d^2$, exact inner/outer Ackermann wheel angles $\delta_{L,R} = \arctan\!\left(\frac{W \tan\delta}{W \mp \frac{T}{2}\tan\delta}\right)$, cornering-speed modulation ($\cos\delta$), and rear differential torque vectoring.
+* **4-Wheel Ackermann UGV (`rover_controller.cpp`):**
+  * **Velocity-Lead Pure-Pursuit &amp; Vortex Avoidance:** Projects a bounded predictive lead point $\mathbf{p}_{\text{lead}} = \mathbf{p}_t + \tau_{\text{lead}}\mathbf{v}_t$ ($\tau_{\text{lead}} \le 0.35\text{ s}$), blends radial obstacle repulsion with tangential vortex curl (`obstacle_vortex_ratio = 0.65`) and heading-cross symmetry breaking to escape collinear saddles, and computes curvature $\kappa = 2\sin\alpha / L_d$ from the unit steered direction so strong repulsion never dilutes steering authority.
+  * **Exact Ackermann Geometry &amp; Centripetal Cornering Limits:** Solves exact inner/outer front wheel angles $\delta_{L,R} = \arctan\!\left(\frac{W \tan\delta}{W \mp \frac{T}{2}\tan\delta}\right)$, regulates standoff with line-of-sight velocity feedforward (`vel_ff_gain = 0.90`), enforces a centripetal cornering ceiling $v_{\text{cap}} = \sqrt{a_{y,\max}/|\kappa|}$ (`max_lateral_accel_mps2 = 2.8`) plus $\cos\delta$ attenuation, and applies rear differential torque vectoring.
 
 </details>
 
@@ -158,9 +160,11 @@ Every subsystem is covered by standalone C++20/CUDA verification targets wired i
 | :--- | :--- | :--- |
 | `test_spsc_queue` | `SpscQueueLockFreeTest` | Ring wrap-around bounds + 500,000 concurrent cross-thread lock-free handoffs |
 | `test_kalman_control` | `KalmanAndSe3ControllerTest` | Latency-compensated KF convergence, Euclidean + Mahalanobis $\chi^2$ outlier gating, occlusion coasting, NIS adaptive $Q$, $SE(3)$ hover, tangential vortex deflection, priority-preserving rotor desaturation, and Ackermann inner/outer steering |
-| `test_control_telemetry` | `ControlTelemetryAndClosedLoopTest` | $SO(3)$ axis-angle / gimbal-lock round-trips, `TelemetryRecorder` p50/p99 &amp; CSV export, 10k-step KF stability, 6-DOF closed-loop pursuit, Ackermann steering symmetry, `DisturbanceObserver3D` wind + `+20%` payload mass rejection, and 50k-iteration pipeline latency benchmark |
-| `test_letterbox_decode` | `LetterboxAndDecodeParityTest` | Aspect-preserving letterbox NCHW layout, anchor-free grid encode/decode round-trip (`< 1e-3 px`), `CpuPreprocessPlan` exact 2x2 NEON box &amp; general LUT parity (`< 1e-5` across aspect ratios), and LUT vs. scalar microbenchmark |
-| `test_ort_backend` | `OrtZeroAllocBackendTest` | Pre-bound `Ort::Value` zero-alloc inference determinism, `OrtBackend::Stats` / Chrome-trace profiling (`end_profiling()`), and dynamic resolution recovery across CPU and Apple CoreML |
+| `test_control_telemetry` | `ControlTelemetryAndClosedLoopTest` | $SO(3)$ axis-angle / gimbal-lock round-trips, `TelemetryRecorder` p50/p99 &amp; CSV export, 10k-step KF stability, 6-DOF closed-loop pursuit, Ackermann velocity-lead / vortex saddle escape / centripetal cornering limits, `DisturbanceObserver3D` wind + `+20%` payload mass rejection, and 50k-iteration pipeline latency benchmark |
+| `test_realtime_invariants` | `RealtimeFlightLoopInvariantsTest` | Global `operator new` trap proving zero heap allocations across the full 200 Hz closed-loop flight &amp; rover hot path, `DisturbanceObserver3D` Bode/frequency response &amp; anti-windup saturation consistency, and latency percentile monotonicity |
+| `test_estimation_and_benchmarks` | `EstimationNumericalAndMicrobenchTest` | Exact 6x6 matrix parity for latency-compensated Kalman Joseph updates, Monte Carlo NIS $\chi^2$ calibration, `OrtBackend::Stats` 512-sample ring-buffer wraparound &amp; percentiles, and per-stage latency microbenchmarks |
+| `test_letterbox_decode` | `LetterboxAndDecodeParityTest` | Aspect-preserving letterbox NCHW layout, NEON vs. scalar anchor-free grid encode/decode round-trip (`< 1e-3 px`), `CpuPreprocessPlan` identity-copy / exact 2x2 NEON box / general LUT parity (`< 1e-5` across aspect ratios), and LUT vs. scalar microbenchmark |
+| `test_ort_backend` | `OrtZeroAllocBackendTest` | Pre-bound `Ort::IoBinding` zero-alloc inference determinism, `OrtBackend::Stats` rolling `p50`/`p95`/`p99`, Chrome-trace `ProfileReport` hotspot &amp; EP offload parsing, and dynamic resolution recovery across CPU and Apple CoreML |
 | `test_cuda_preprocess` | `CudaPreprocessParityTest` | *(When `AEGIS_ENABLE_CUDA=ON`)* FP32/FP16 CUDA kernel numerical parity (`< 1e-5`) vs. `cpu_preprocess_letterbox_nchw` |
 
 ```bash

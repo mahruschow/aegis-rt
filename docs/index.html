@@ -232,7 +232,7 @@
       <h2>Interactive Amdahl's Law Bottleneck Explorer</h2>
       <div class="card">
         <p style="color:var(--muted); margin-bottom:1rem;">
-          Click a hardware backend below to inspect why accelerating neural inference <strong>9.6x</strong> shifts host CPU image preprocessing from 4.3% to <strong>~30% of total frame time</strong>—motivating our <strong>ARM NEON SIMD 2&times;2 Box-Downsample &amp; Separable Bilinear LUT</strong> (<code>CpuPreprocessPlan</code>), zero-alloc pre-bound ORT tensors with Chrome-trace profiling (<code>OrtBackend::Stats</code>), and custom fused CUDA kernel (<code>src/kernels/preprocess.cu</code>) on GPU.
+          Click a hardware backend below to inspect why accelerating neural inference <strong>9.6x</strong> shifts host CPU image preprocessing from 4.3% to <strong>~30% of total frame time</strong>—motivating our <strong>ARM NEON SIMD Identity-Copy, 2&times;2 Box-Downsample &amp; Grid Decode</strong> (<code>CpuPreprocessPlan</code>), zero-alloc <code>Ort::IoBinding</code> with rolling <code>p50/p95/p99</code> percentiles &amp; Chrome-trace hotspot profiling (<code>OrtBackend::ProfileReport</code>), and custom fused CUDA kernel (<code>src/kernels/preprocess.cu</code>) on GPU.
         </p>
         <div class="tabs" id="tabs-backend">
           <button class="tab-btn active" onclick="setBackend('cpu', this)">ORT-CPU (FP32)</button>
@@ -266,12 +266,14 @@
         <p style="color:var(--muted); margin-bottom:1rem;">
           Explore the exact real-time algorithms running inside <code>src/control/</code>: switch between the
           <strong>Tangential Vortex Potential-Field Avoidance</strong> simulator, the <strong>Adaptive NIS Kalman Tracker</strong>,
-          and the <strong>Momentum-Based 3D Disturbance Observer (Wind &amp; Mass Rejection)</strong>.
+          the <strong>Momentum-Based 3D Disturbance Observer (Wind &amp; Mass Rejection)</strong>, and the
+          <strong>Ackermann Rover Velocity-Lead &amp; Centripetal Cornering Lab</strong>.
         </p>
         <div class="tabs" id="tabs-lab">
           <button class="tab-btn active" onclick="setLabMode('vortex', this)">1. Vortex Potential-Field Pursuit</button>
           <button class="tab-btn" onclick="setLabMode('kalman', this)">2. Adaptive NIS Kalman &amp; Outlier Gate</button>
           <button class="tab-btn" onclick="setLabMode('dob', this)">3. 3D Disturbance Observer (Wind &amp; Mass)</button>
+          <button class="tab-btn" onclick="setLabMode('rover', this)">4. Ackermann Velocity-Lead &amp; Cornering</button>
         </div>
 
         <div id="lab-vortex" class="lab-grid">
@@ -357,6 +359,37 @@
           </div>
         </div>
 
+        <div id="lab-rover" class="lab-grid" style="display:none;">
+          <canvas id="canvas-rover" class="lab-canvas" width="640" height="400"></canvas>
+          <div class="control-panel">
+            <div class="slider-group">
+              <div class="slider-hdr"><span>Velocity-Lead Horizon (&tau;<sub>lead</sub>)</span><strong id="val-r-lead">0.35 s</strong></div>
+              <input id="sl-r-lead" type="range" min="0.0" max="0.50" step="0.05" value="0.35" />
+              <p style="font-size:0.78rem; color:var(--muted); margin-top:0.35rem;">
+                Matches <code>max_lead_time_s</code> in <code>rover_controller.hpp</code>: projects <code>p<sub>lead</sub> = p<sub>t</sub> + &tau;&middot;v<sub>t</sub></code> to cut corner lag on fast targets.
+              </p>
+            </div>
+            <div class="slider-group">
+              <div class="slider-hdr"><span>Vortex Curl Ratio (&beta;)</span><strong id="val-r-vortex">0.65</strong></div>
+              <input id="sl-r-vortex" type="range" min="0.0" max="1.0" step="0.05" value="0.65" />
+            </div>
+            <div class="slider-group">
+              <div class="slider-hdr"><span>Centripetal Limit (a<sub>y,max</sub>)</span><strong id="val-r-ay">2.8 m/s&sup2;</strong></div>
+              <input id="sl-r-ay" type="range" min="1.0" max="5.0" step="0.2" value="2.8" />
+            </div>
+            <div class="stat-grid" style="margin-top:0;">
+              <div class="stat-box"><div id="r-steer" class="stat-val">0.0&deg; / 0.0&deg;</div><div class="stat-lbl">Ackermann &delta;<sub>L</sub> / &delta;<sub>R</sub></div></div>
+              <div class="stat-box"><div id="r-speed" class="stat-val">0.00 m/s</div><div class="stat-lbl">Rover Speed</div></div>
+              <div class="stat-box"><div id="r-ay" class="stat-val">0.00 m/s&sup2;</div><div class="stat-lbl">Lateral Accel</div></div>
+              <div class="stat-box"><div id="r-clear" class="stat-val">1.80 m</div><div class="stat-lbl">Min Clearance</div></div>
+            </div>
+            <div class="action-row">
+              <button class="action-btn" onclick="resetRoverSim('slalom')">Slalom Pursuit</button>
+              <button class="action-btn warn" onclick="resetRoverSim('saddle')">Collinear Saddle</button>
+            </div>
+          </div>
+        </div>
+
         <div class="math-grid">
           <div class="math-card">
             <h4>Latency-Compensated Joseph KF</h4>
@@ -374,9 +407,9 @@
             <div class="eq">e&#7523; = &frac12;(R&#7496;&#7488;R - R&#7488;R&#7496;)&or;,  f&#7522; &isin; [0.2, 7.5] N</div>
           </div>
           <div class="math-card">
-            <h4>Ackermann Pure-Pursuit</h4>
-            <p>Computes exact inner/outer front wheel angles around the instantaneous turning center plus rear torque vectoring.</p>
-            <div class="eq">&delta;&#737;,&#7523; = atan(W&middot;tan&delta; / (W &mp; &frac12;T&middot;tan&delta;))</div>
+            <h4>Ackermann Velocity-Lead &amp; Cornering</h4>
+            <p>Solves exact inner/outer front wheel angles with predictive lead, vortex saddle escape, centripetal speed bounds, and torque vectoring.</p>
+            <div class="eq">&delta;&#737;,&#7523; = atan(W&middot;tan&delta; / (W &mp; &frac12;T&middot;tan&delta;)),  v &le; &radic;(a&#7527;,&#8344;/|&kappa;|)</div>
           </div>
         </div>
       </div>
@@ -428,7 +461,7 @@
       rover: {
         gif: "media/rover_pursuit.gif",
         title: "Ackermann Pure-Pursuit & Torque Vectoring (4-Wheel UGV)",
-        desc: "Zero-shot deployment of the exact same ONNX detector onto a 4-wheel steered ground rover with exact inner/outer Ackermann steering geometry, potential-field obstacle repulsion, and cornering-modulated rear torque vectoring.",
+        desc: "Zero-shot deployment of the exact same ONNX detector onto a 4-wheel steered ground rover with predictive velocity-lead pursuit, tangential vortex obstacle avoidance, exact inner/outer Ackermann steering, centripetal cornering speed limits, and rear torque vectoring.",
         lat: "1.04 ms", hz: "929 Hz", rmse: "0.057 m", det: "100.0%"
       }
     };
@@ -482,6 +515,7 @@
       document.getElementById('lab-vortex').style.display = (mode === 'vortex') ? 'grid' : 'none';
       document.getElementById('lab-kalman').style.display = (mode === 'kalman') ? 'grid' : 'none';
       document.getElementById('lab-dob').style.display = (mode === 'dob') ? 'grid' : 'none';
+      document.getElementById('lab-rover').style.display = (mode === 'rover') ? 'grid' : 'none';
     }
 
     // 1. Vortex Potential-Field Simulator (mirrors QuadrotorController::compute_command)
@@ -1143,17 +1177,313 @@
       dCtx.fillText("Crosshair: Hover Setpoint (1.55m)  |  Green/Amber: Hover Error  |  Blue: Observed vs True Wind", 16, 20);
     }
 
+    // 4. Ackermann Rover Velocity-Lead, Vortex Avoidance & Cornering Limits (mirrors AckermannRoverController)
+    const rCanvas = document.getElementById('canvas-rover');
+    const rCtx = rCanvas.getContext('2d');
+    const slRLead = document.getElementById('sl-r-lead');
+    const slRVortex = document.getElementById('sl-r-vortex');
+    const slRAy = document.getElementById('sl-r-ay');
+
+    function updateRoverLabels() {
+      document.getElementById('val-r-lead').textContent = Number(slRLead.value).toFixed(2) + " s";
+      document.getElementById('val-r-vortex').textContent = Number(slRVortex.value).toFixed(2);
+      document.getElementById('val-r-ay').textContent = Number(slRAy.value).toFixed(1) + " m/s²";
+    }
+    slRLead.addEventListener('input', updateRoverLabels);
+    slRVortex.addEventListener('input', updateRoverLabels);
+    slRAy.addEventListener('input', updateRoverLabels);
+
+    const rSim = {
+      scenario: 'slalom',
+      t: 0,
+      rover: { x: -3.2, y: 0.0, yaw: 0.0, v: 0.0, steerL: 0.0, steerR: 0.0, centerDelta: 0.0, capActive: false, trail: [] },
+      target: { x: 2.2, y: 0.0, vx: 0.0, vy: 0.0 },
+      leadPt: { x: 2.2, y: 0.0 },
+      obstacles: []
+    };
+
+    function resetRoverSim(scenario) {
+      rSim.scenario = scenario;
+      rSim.t = 0;
+      rSim.rover = { x: -3.3, y: 0.0, yaw: 0.0, v: 0.0, steerL: 0.0, steerR: 0.0, centerDelta: 0.0, capActive: false, trail: [] };
+      if (scenario === 'saddle') {
+        rSim.target = { x: 3.1, y: 0.0, vx: 0.0, vy: 0.0 };
+        rSim.obstacles = [{ x: -0.15, y: 0.0, r: 0.42 }];
+      } else {
+        rSim.target = { x: 1.8, y: 0.0, vx: 0.0, vy: 1.4 };
+        rSim.obstacles = [
+          { x: -0.8, y: 0.75, r: 0.36 },
+          { x: 1.1, y: -0.70, r: 0.36 },
+          { x: 0.15, y: 0.05, r: 0.32 }
+        ];
+      }
+      rSim.leadPt = { x: rSim.target.x, y: rSim.target.y };
+    }
+
+    function stepRoverSim(dt) {
+      rSim.t += dt;
+      const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+      if (rSim.scenario === 'slalom') {
+        const w = 0.72;
+        const tx = 2.6 * Math.sin(w * rSim.t);
+        const ty = 1.45 * Math.sin(2.0 * w * rSim.t);
+        const tvx = 2.6 * w * Math.cos(w * rSim.t);
+        const tvy = 1.45 * 2.0 * w * Math.cos(2.0 * w * rSim.t);
+        rSim.target = { x: tx, y: ty, vx: tvx, vy: tvy };
+      }
+
+      const rv = rSim.rover;
+      const tg = rSim.target;
+      const W = 0.36, T = 0.30, maxSteer = 0.62, maxSpeed = 3.2, standoff = 1.95;
+      const maxLead = Number(slRLead.value);
+      const vortexRatio = Number(slRVortex.value);
+      const maxAy = Number(slRAy.value);
+
+      const rawX = tg.x - rv.x, rawY = tg.y - rv.y;
+      const targetDist = Math.hypot(rawX, rawY);
+      const cy = Math.cos(rv.yaw), sy = Math.sin(rv.yaw);
+      const losX = targetDist > 1e-3 ? rawX / targetDist : cy;
+      const losY = targetDist > 1e-3 ? rawY / targetDist : sy;
+
+      const leadTime = maxLead > 0 ? clamp(targetDist / maxSpeed, 0.0, maxLead) : 0.0;
+      let leadX = tg.vx * leadTime, leadY = tg.vy * leadTime;
+      const leadNorm = Math.hypot(leadX, leadY);
+      if (leadNorm > 2.0 * standoff) {
+        leadX *= (2.0 * standoff) / leadNorm;
+        leadY *= (2.0 * standoff) / leadNorm;
+      }
+      rSim.leadPt = { x: tg.x + leadX, y: tg.y + leadY };
+
+      const goalX = rawX + leadX, goalY = rawY + leadY;
+      const goalDist = Math.hypot(goalX, goalY);
+      const hasGoal = goalDist > 1e-3;
+      const gDirX = hasGoal ? goalX / goalDist : losX;
+      const gDirY = hasGoal ? goalY / goalDist : losY;
+
+      let repX = 0.0, repY = 0.0, minClear = 9.9;
+      for (const ob of rSim.obstacles) {
+        const dx = rv.x - ob.x, dy = rv.y - ob.y;
+        const centerD = Math.hypot(dx, dy);
+        const surfD = Math.max(0.05, centerD - ob.r - 0.16);
+        minClear = Math.min(minClear, surfD);
+        if (surfD < 1.25 && centerD > 1e-4) {
+          const wRep = Math.min(3.5, 1.8 * (1.0 / surfD - 1.0 / 1.25) / surfD);
+          const rx = dx / centerD, ry = dy / centerD;
+          repX += wRep * rx;
+          repY += wRep * ry;
+          if (hasGoal && vortexRatio > 0.0) {
+            const approachDot = rx * gDirX + ry * gDirY;
+            if (approachDot < 0.0) {
+              const gpX = -gDirY, gpY = gDirX;
+              const latDot = rx * gpX + ry * gpY;
+              let sign = 1.0;
+              if (Math.abs(latDot) > 1e-6) {
+                sign = latDot >= 0.0 ? 1.0 : -1.0;
+              } else {
+                const hCross = cy * gDirY - sy * gDirX;
+                sign = hCross >= 0.0 ? 1.0 : -1.0;
+              }
+              const vMag = vortexRatio * wRep * (-approachDot);
+              repX += vMag * sign * gpX;
+              repY += vMag * sign * gpY;
+            }
+          }
+        }
+      }
+
+      const attH = Math.min(goalDist, 2.5);
+      const stWX = gDirX * attH + repX;
+      const stWY = gDirY * attH + repY;
+      const xBody = cy * stWX + sy * stWY;
+      const yBody = -sy * stWX + cy * stWY;
+
+      const stNorm = Math.hypot(xBody, yBody);
+      const ld = clamp(goalDist, 0.95, 2.8);
+      let curvature = 0.0;
+      if (stNorm > 1e-6) {
+        const cosA = xBody / stNorm, sinA = yBody / stNorm;
+        curvature = (2.0 * sinA) / ld;
+        if (cosA < -0.05) curvature = sinA >= 0.0 ? 2.5 : -2.5;
+      }
+
+      const centerDelta = clamp(Math.atan(curvature * W), -maxSteer, maxSteer);
+      const tanD = Math.tan(centerDelta);
+      let steerL = centerDelta, steerR = centerDelta;
+      if (Math.abs(tanD) > 1e-5) {
+        steerL = Math.atan((W * tanD) / (W - 0.5 * T * tanD));
+        steerR = Math.atan((W * tanD) / (W + 0.5 * T * tanD));
+      }
+      rv.steerL = clamp(steerL, -maxSteer, maxSteer);
+      rv.steerR = clamp(steerR, -maxSteer, maxSteer);
+      rv.centerDelta = centerDelta;
+
+      const distErr = targetDist - standoff;
+      const targetLosSpeed = tg.vx * losX + tg.vy * losY;
+      let desiredV = clamp(2.2 * distErr + 0.90 * targetLosSpeed, -1.2, maxSpeed);
+      desiredV *= Math.max(0.45, Math.cos(centerDelta));
+
+      const realizedKappa = Math.abs(tanD) / W;
+      let capActive = false;
+      if (desiredV > 0.0 && realizedKappa > 1e-4) {
+        const cornerCap = Math.max(0.45, Math.sqrt(maxAy / realizedKappa));
+        if (cornerCap < desiredV) {
+          desiredV = cornerCap;
+          capActive = true;
+        }
+      }
+      if (xBody < 0.0 && Math.abs(distErr) < 0.8) desiredV = 0.9;
+      rv.capActive = capActive;
+
+      // Kinematic Ackermann bicycle integration with smooth longitudinal response
+      const accel = clamp(4.0 * (desiredV - rv.v), -4.5, 4.5);
+      rv.v = clamp(rv.v + accel * dt, -1.2, maxSpeed);
+      rv.yaw += (rv.v / W) * tanD * dt;
+      rv.x = clamp(rv.x + rv.v * Math.cos(rv.yaw) * dt, -4.1, 4.1);
+      rv.y = clamp(rv.y + rv.v * Math.sin(rv.yaw) * dt, -2.4, 2.4);
+
+      rv.trail.push({ x: rv.x, y: rv.y, cap: capActive });
+      if (rv.trail.length > 130) rv.trail.shift();
+
+      if (activeLab === 'rover') {
+        const degL = (rv.steerL * 180 / Math.PI).toFixed(1);
+        const degR = (rv.steerR * 180 / Math.PI).toFixed(1);
+        const latAcc = rv.v * rv.v * realizedKappa;
+        document.getElementById('r-steer').textContent = degL + "° / " + degR + "°";
+        document.getElementById('r-speed').textContent = rv.v.toFixed(2) + " m/s";
+        document.getElementById('r-ay').textContent = latAcc.toFixed(2) + " m/s²";
+        document.getElementById('r-clear').textContent = minClear.toFixed(2) + " m";
+      }
+    }
+
+    function drawRoverSim() {
+      const w = rCanvas.width, h = rCanvas.height;
+      rCtx.clearRect(0, 0, w, h);
+      const scale = 72;
+      const toPx = (wx, wy) => [w * 0.5 + wx * scale, h * 0.5 - wy * scale];
+
+      // Arena grid
+      rCtx.strokeStyle = "rgba(148, 163, 184, 0.08)";
+      rCtx.lineWidth = 1;
+      for (let gx = -4; gx <= 4; gx++) {
+        const [px] = toPx(gx, 0);
+        rCtx.beginPath(); rCtx.moveTo(px, 26); rCtx.lineTo(px, h - 18); rCtx.stroke();
+      }
+      for (let gy = -2; gy <= 2; gy++) {
+        const [, py] = toPx(0, gy);
+        rCtx.beginPath(); rCtx.moveTo(16, py); rCtx.lineTo(w - 16, py); rCtx.stroke();
+      }
+
+      // Obstacles + influence ring
+      for (const ob of rSim.obstacles) {
+        const [ox, oy] = toPx(ob.x, ob.y);
+        rCtx.beginPath();
+        rCtx.arc(ox, oy, (ob.r + 1.25) * scale, 0, Math.PI * 2);
+        rCtx.strokeStyle = "rgba(245, 158, 11, 0.16)";
+        rCtx.setLineDash([4, 4]);
+        rCtx.stroke();
+        rCtx.setLineDash([]);
+
+        rCtx.beginPath();
+        rCtx.arc(ox, oy, ob.r * scale, 0, Math.PI * 2);
+        rCtx.fillStyle = "rgba(100, 116, 139, 0.55)";
+        rCtx.fill();
+        rCtx.strokeStyle = "#94a3b8";
+        rCtx.lineWidth = 1.6;
+        rCtx.stroke();
+      }
+
+      // Rover trail (emerald = normal, sky blue = centripetal cornering cap active)
+      const trail = rSim.rover.trail;
+      for (let i = 1; i < trail.length; ++i) {
+        const [x0, y0] = toPx(trail[i - 1].x, trail[i - 1].y);
+        const [x1, y1] = toPx(trail[i].x, trail[i].y);
+        rCtx.beginPath();
+        rCtx.moveTo(x0, y0);
+        rCtx.lineTo(x1, y1);
+        rCtx.strokeStyle = trail[i].cap ? "rgba(56, 189, 248, 0.85)" : "rgba(16, 185, 129, 0.75)";
+        rCtx.lineWidth = 2.4;
+        rCtx.stroke();
+      }
+
+      // Target beacon & velocity-lead aim point
+      const [tx, ty] = toPx(rSim.target.x, rSim.target.y);
+      const [lx, ly] = toPx(rSim.leadPt.x, rSim.leadPt.y);
+      rCtx.beginPath();
+      rCtx.moveTo(tx, ty);
+      rCtx.lineTo(lx, ly);
+      rCtx.strokeStyle = "rgba(245, 158, 11, 0.75)";
+      rCtx.setLineDash([4, 3]);
+      rCtx.lineWidth = 1.6;
+      rCtx.stroke();
+      rCtx.setLineDash([]);
+
+      // Lead crosshair
+      rCtx.strokeStyle = "#f59e0b";
+      rCtx.lineWidth = 1.6;
+      rCtx.beginPath(); rCtx.moveTo(lx - 7, ly); rCtx.lineTo(lx + 7, ly); rCtx.stroke();
+      rCtx.beginPath(); rCtx.moveTo(lx, ly - 7); rCtx.lineTo(lx, ly + 7); rCtx.stroke();
+
+      // Target dot
+      rCtx.beginPath();
+      rCtx.arc(tx, ty, 8, 0, Math.PI * 2);
+      rCtx.fillStyle = "#ef4444";
+      rCtx.fill();
+
+      // Articulated 4-wheel Ackermann Rover chassis
+      const rv = rSim.rover;
+      const [rx, ry] = toPx(rv.x, rv.y);
+      rCtx.save();
+      rCtx.translate(rx, ry);
+      rCtx.rotate(-rv.yaw);
+      // Chassis body
+      rCtx.fillStyle = rv.capActive ? "rgba(56, 189, 248, 0.25)" : "rgba(16, 185, 129, 0.22)";
+      rCtx.strokeStyle = rv.capActive ? "#38bdf8" : "#10b981";
+      rCtx.lineWidth = 2;
+      rCtx.fillRect(-17, -11, 34, 22);
+      rCtx.strokeRect(-17, -11, 34, 22);
+
+      // Rear wheels (fixed)
+      rCtx.fillStyle = "#cbd5e1";
+      rCtx.fillRect(-16, -15, 9, 4);
+      rCtx.fillRect(-16, 11, 9, 4);
+
+      // Front Left wheel (rotated by -steerL in canvas coords)
+      rCtx.save();
+      rCtx.translate(12, -13);
+      rCtx.rotate(-rv.steerL);
+      rCtx.fillStyle = "#38bdf8";
+      rCtx.fillRect(-5, -2.2, 10, 4.4);
+      rCtx.restore();
+
+      // Front Right wheel (rotated by -steerR in canvas coords)
+      rCtx.save();
+      rCtx.translate(12, 13);
+      rCtx.rotate(-rv.steerR);
+      rCtx.fillStyle = "#38bdf8";
+      rCtx.fillRect(-5, -2.2, 10, 4.4);
+      rCtx.restore();
+      rCtx.restore();
+
+      rCtx.fillStyle = "#94a3b8";
+      rCtx.font = "11px ui-monospace, monospace";
+      rCtx.fillText("Red: Target  |  Amber +: Velocity-Lead Aim  |  Green: Cruise  |  Cyan: Centripetal Cap Active", 16, 20);
+    }
+
     updateDobLabels();
+    updateRoverLabels();
     resetVortexSim('collinear');
     resetKalmanSim();
     resetDobSim();
+    resetRoverSim('slalom');
     setInterval(() => {
       stepVortexSim(0.03);
       stepKalmanSim(0.033);
       stepDobSim();
+      stepRoverSim(0.033);
       if (activeLab === 'vortex') drawVortexSim();
       else if (activeLab === 'kalman') drawKalmanSim();
-      else drawDobSim();
+      else if (activeLab === 'dob') drawDobSim();
+      else drawRoverSim();
     }, 33);
   </script>
 </body>
