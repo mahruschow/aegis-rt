@@ -789,6 +789,226 @@ void test_disturbance_observer_and_wind_rejection() {
     AEGIS_REQUIRE(std::abs(est_dob.z - (-1.9620)) < 0.10);
 }
 
+void step_quadrotor_6dof(core::DroneState& sim,
+                         const core::RotorCommand& u,
+                         const control::QuadrotorController::Config& cfg,
+                         double dt) noexcept {
+    constexpr double kIx = 0.0095, kIy = 0.0095, kIz = 0.0175;
+    const double thrust = u.motor_thrusts_n[0] + u.motor_thrusts_n[1] +
+                          u.motor_thrusts_n[2] + u.motor_thrusts_n[3];
+    const double mx = cfg.arm_length_m * (-u.motor_thrusts_n[0] + u.motor_thrusts_n[1] +
+                                          u.motor_thrusts_n[2] - u.motor_thrusts_n[3]);
+    const double my = cfg.arm_length_m * (-u.motor_thrusts_n[0] - u.motor_thrusts_n[1] +
+                                          u.motor_thrusts_n[2] + u.motor_thrusts_n[3]);
+    const double mz = cfg.yaw_torque_coeff * (u.motor_thrusts_n[0] - u.motor_thrusts_n[1] +
+                                              u.motor_thrusts_n[2] - u.motor_thrusts_n[3]);
+
+    const core::Vec3 thrust_world = sim.quat.rotate_body_to_world({0.0, 0.0, thrust});
+    sim.vel += core::Vec3{
+                   thrust_world.x / cfg.mass_kg,
+                   thrust_world.y / cfg.mass_kg,
+                   thrust_world.z / cfg.mass_kg - cfg.gravity} *
+               dt;
+    sim.pos += sim.vel * dt;
+
+    const core::Vec3 Iw{kIx * sim.omega_body.x, kIy * sim.omega_body.y, kIz * sim.omega_body.z};
+    const core::Vec3 coriolis = sim.omega_body.cross(Iw);
+    sim.omega_body.x += ((mx - coriolis.x) / kIx) * dt;
+    sim.omega_body.y += ((my - coriolis.y) / kIy) * dt;
+    sim.omega_body.z += ((mz - coriolis.z) / kIz) * dt;
+
+    const core::Quat& q = sim.quat;
+    const core::Vec3& w = sim.omega_body;
+    sim.quat = normalize_quat({
+        q.w + 0.5 * (-q.x * w.x - q.y * w.y - q.z * w.z) * dt,
+        q.x + 0.5 * ( q.w * w.x + q.y * w.z - q.z * w.y) * dt,
+        q.y + 0.5 * ( q.w * w.y - q.x * w.z + q.z * w.x) * dt,
+        q.z + 0.5 * ( q.w * w.z + q.x * w.y - q.y * w.x) * dt});
+}
+
+void test_quadrotor_yaw_ff_velocity_lead_and_obstacle_braking() {
+    control::QuadrotorController::Config cfg{};
+    control::QuadrotorController ctrl(cfg);
+
+    // 1. Non-finite drone state and non-finite target fields safely return bounded hover thrust
+    {
+        core::DroneState bad_drone{};
+        bad_drone.pos = {std::numeric_limits<double>::quiet_NaN(), 0.0, 1.55};
+        bad_drone.quat = {1.0, 0.0, 0.0, 0.0};
+        core::TargetEstimate3D target{};
+        target.pos_world = {2.6, 0.0, 1.30};
+        target.valid = true;
+
+        double clr = 0.0;
+        const auto cmd_bad_drone = ctrl.compute_command(bad_drone, target, nullptr, 0, clr);
+        AEGIS_REQUIRE(std::abs(clr - 99.0) < 1e-9);
+        AEGIS_REQUIRE(std::abs(cmd_bad_drone.collective_thrust_n - cfg.mass_kg * cfg.gravity) < 1e-9);
+        for (double f : cmd_bad_drone.motor_thrusts_n) {
+            AEGIS_REQUIRE(std::isfinite(f));
+            AEGIS_REQUIRE(f >= cfg.min_motor_thrust_n - 1e-9 && f <= cfg.max_motor_thrust_n + 1e-9);
+        }
+
+        core::DroneState ok_drone{};
+        ok_drone.pos = {0.0, 0.0, cfg.cruise_altitude_m};
+        ok_drone.quat = {1.0, 0.0, 0.0, 0.0};
+        core::TargetEstimate3D bad_target = target;
+        bad_target.vel_world.y = std::numeric_limits<double>::infinity();
+        const auto cmd_bad_target = ctrl.compute_command(ok_drone, bad_target, nullptr, 0, clr);
+        AEGIS_REQUIRE(std::abs(cmd_bad_target.collective_thrust_n - cfg.mass_kg * cfg.gravity) < 1e-3);
+        for (double f : cmd_bad_target.motor_thrusts_n) {
+            AEGIS_REQUIRE(std::isfinite(f));
+        }
+    }
+
+    // 2. Analytical LOS yaw-rate feedforward & Coriolis decoupling torque
+    {
+        control::QuadrotorController::Config no_yaw_ff_cfg = cfg;
+        no_yaw_ff_cfg.max_yaw_rate_rad_s = 0.0;
+        control::QuadrotorController no_yaw_ff_ctrl(no_yaw_ff_cfg);
+
+        core::DroneState drone{};
+        drone.pos = {0.0, 0.0, 1.55};
+        drone.quat = {1.0, 0.0, 0.0, 0.0};
+        core::TargetEstimate3D lateral_target{};
+        lateral_target.pos_world = {2.6, 0.0, 1.30};
+        lateral_target.vel_world = {0.0, 2.6, 0.0};  // ~1.0 rad/s CCW bearing rate
+        lateral_target.valid = true;
+
+        double clr = 0.0;
+        const auto cmd_no_ff = no_yaw_ff_ctrl.compute_command(drone, lateral_target, nullptr, 0, clr);
+        const auto cmd_with_ff = ctrl.compute_command(drone, lateral_target, nullptr, 0, clr);
+        AEGIS_REQUIRE(cmd_with_ff.body_moment_nm.z > cmd_no_ff.body_moment_nm.z + 0.30);
+
+        // Gyroscopic Coriolis decoupling omega x (J * omega)
+        control::QuadrotorController::Config no_coriolis_cfg = cfg;
+        no_coriolis_cfg.inertia_diag_kgm2 = {0.0, 0.0, 0.0};
+        control::QuadrotorController no_coriolis_ctrl(no_coriolis_cfg);
+
+        core::DroneState spin_drone = drone;
+        spin_drone.omega_body = {2.0, -1.5, 1.2};
+        core::TargetEstimate3D static_target{};
+        static_target.pos_world = {2.6, 0.0, 1.30};
+        static_target.valid = true;
+        const auto cmd_cor = ctrl.compute_command(spin_drone, static_target, nullptr, 0, clr);
+        const auto cmd_nocor = no_coriolis_ctrl.compute_command(spin_drone, static_target, nullptr, 0, clr);
+
+        const core::Vec3 Iw{
+            cfg.inertia_diag_kgm2.x * spin_drone.omega_body.x,
+            cfg.inertia_diag_kgm2.y * spin_drone.omega_body.y,
+            cfg.inertia_diag_kgm2.z * spin_drone.omega_body.z};
+        const core::Vec3 expected_coriolis = spin_drone.omega_body.cross(Iw);
+        const core::Vec3 delta_tau = cmd_cor.body_moment_nm - cmd_nocor.body_moment_nm;
+        AEGIS_REQUIRE((delta_tau - expected_coriolis).norm() < 1e-9);
+    }
+
+    // 3. Closed-loop 6-DOF pursuit of agile figure-8 Lissajous target (matches pursuit_arena.xml)
+    auto run_lissajous = [&](bool enable_upgrades) {
+        control::QuadrotorController::Config c = cfg;
+        if (!enable_upgrades) {
+            c.vel_ff_gain_xy = 0.90;
+            c.vel_ff_gain_z = 0.80;
+            c.max_yaw_rate_rad_s = 0.0;
+            c.inertia_diag_kgm2 = {0.0, 0.0, 0.0};
+        }
+        control::QuadrotorController local_ctrl(c);
+
+        core::DroneState sim{};
+        sim.pos = {-0.2, 0.0, 1.55};
+        sim.quat = {1.0, 0.0, 0.0, 0.0};
+
+        constexpr double dt = 0.005;  // 200 Hz
+        constexpr double kOmega = 0.75;
+
+        double sq_standoff_err = 0.0;
+        double sq_yaw_err = 0.0;
+        int ss_count = 0;
+
+        for (int step = 0; step < 1600; ++step) {  // 8.0 seconds
+            const double t = static_cast<double>(step) * dt;
+            core::TargetEstimate3D tgt{};
+            tgt.pos_world = {
+                2.8 + 1.65 * std::sin(kOmega * t),
+                1.10 * std::sin(2.0 * kOmega * t),
+                1.15 + 0.25 * std::sin(1.5 * kOmega * t)};
+            tgt.vel_world = {
+                1.65 * kOmega * std::cos(kOmega * t),
+                1.10 * 2.0 * kOmega * std::cos(2.0 * kOmega * t),
+                0.25 * 1.5 * kOmega * std::cos(1.5 * kOmega * t)};
+            tgt.valid = true;
+
+            double clr = 0.0;
+            const auto u = local_ctrl.compute_command(sim, tgt, nullptr, 0, clr);
+
+            if (step >= 800) {  // Steady-state window [4.0s, 8.0s)
+                const double dist_xy = (tgt.pos_world - sim.pos).norm_xy();
+                const double standoff_err = dist_xy - cfg.standoff_distance_m;
+                const double los_yaw = std::atan2(tgt.pos_world.y - sim.pos.y, tgt.pos_world.x - sim.pos.x);
+                const double drone_yaw = sim.quat.to_euler_zyx().z;
+                double yaw_err = std::fmod(drone_yaw - los_yaw + kPi, 2.0 * kPi);
+                if (yaw_err < 0.0) yaw_err += 2.0 * kPi;
+                yaw_err -= kPi;
+
+                sq_standoff_err += standoff_err * standoff_err;
+                sq_yaw_err += yaw_err * yaw_err;
+                ++ss_count;
+            }
+
+            step_quadrotor_6dof(sim, u, cfg, dt);
+        }
+
+        return std::pair<double, double>{
+            std::sqrt(sq_standoff_err / static_cast<double>(ss_count)),
+            std::sqrt(sq_yaw_err / static_cast<double>(ss_count))};
+    };
+
+    const auto [base_standoff_rmse, base_yaw_rmse] = run_lissajous(false);
+    const auto [upg_standoff_rmse, upg_yaw_rmse] = run_lissajous(true);
+    if (upg_yaw_rmse >= base_yaw_rmse * 0.60 || upg_standoff_rmse >= 0.15) {
+        std::cerr << "Lissajous RMSE baseline=(standoff=" << base_standoff_rmse
+                  << ", yaw=" << base_yaw_rmse << ") upgraded=(standoff="
+                  << upg_standoff_rmse << ", yaw=" << upg_yaw_rmse << ")\n";
+    }
+    AEGIS_REQUIRE(upg_yaw_rmse < base_yaw_rmse * 0.60);
+    AEGIS_REQUIRE(upg_standoff_rmse <= base_standoff_rmse + 0.01);
+    AEGIS_REQUIRE(upg_standoff_rmse < 0.15);
+    AEGIS_REQUIRE(upg_yaw_rmse < 0.04);
+
+    // 4. Velocity-aware radial obstacle braking keeps higher clearance on high-speed pillar approach
+    auto run_fast_approach = [&](double obs_vel_gain) {
+        control::QuadrotorController::Config c = cfg;
+        c.obstacle_vel_gain = obs_vel_gain;
+        control::QuadrotorController local_ctrl(c);
+
+        core::DroneState sim{};
+        sim.pos = {-0.2, 0.0, 1.55};
+        sim.vel = {2.5, 0.0, 0.0};
+        sim.quat = {1.0, 0.0, 0.0, 0.0};
+        const control::ObstacleCylinder pillar{2.0, 0.15, 0.32};
+        core::TargetEstimate3D tgt{};
+        tgt.pos_world = {4.8, 0.0, 1.30};
+        tgt.valid = true;
+
+        constexpr double dt = 0.005;
+        double min_clr = 99.0;
+        for (int step = 0; step < 700; ++step) {
+            double clr = 0.0;
+            const auto u = local_ctrl.compute_command(sim, tgt, &pillar, 1, clr);
+            min_clr = std::min(min_clr, std::hypot(sim.pos.x - pillar.x, sim.pos.y - pillar.y) - pillar.radius);
+            step_quadrotor_6dof(sim, u, cfg, dt);
+        }
+        return min_clr;
+    };
+
+    const double clr_static_only = run_fast_approach(0.0);
+    const double clr_vel_brake = run_fast_approach(cfg.obstacle_vel_gain);
+    if (clr_vel_brake <= 0.25 || clr_vel_brake <= clr_static_only + 0.03) {
+        std::cerr << "Fast pillar approach clr_static=" << clr_static_only
+                  << " clr_vel_brake=" << clr_vel_brake << "\n";
+    }
+    AEGIS_REQUIRE(clr_vel_brake > 0.25);
+    AEGIS_REQUIRE(clr_vel_brake > clr_static_only + 0.03);
+}
+
 void benchmark_realtime_control_pipeline() {
     control::KalmanTracker3D kf;
     control::QuadrotorController drone_ctrl;
@@ -850,6 +1070,7 @@ int main() {
     test_rover_symmetry_and_closed_loop();
     test_rover_predictive_pursuit_vortex_and_cornering();
     test_disturbance_observer_and_wind_rejection();
+    test_quadrotor_yaw_ff_velocity_lead_and_obstacle_braking();
     benchmark_realtime_control_pipeline();
     return 0;
 }

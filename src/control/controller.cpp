@@ -6,6 +6,23 @@
 namespace aegis::control {
 
 namespace {
+[[nodiscard]] bool is_finite_vec3(const core::Vec3& v) noexcept {
+    return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
+}
+
+[[nodiscard]] bool is_finite_quat(const core::Quat& q) noexcept {
+    return std::isfinite(q.w) && std::isfinite(q.x) && std::isfinite(q.y) && std::isfinite(q.z);
+}
+
+[[nodiscard]] core::Quat normalize_quat_or_identity(const core::Quat& q) noexcept {
+    const double norm = std::sqrt(q.w * q.w + q.x * q.x + q.y * q.y + q.z * q.z);
+    if (norm < 1e-9 || !std::isfinite(norm)) {
+        return {1.0, 0.0, 0.0, 0.0};
+    }
+    const double inv = 1.0 / norm;
+    return {q.w * inv, q.x * inv, q.y * inv, q.z * inv};
+}
+
 struct Mat3 {
     double m[3][3]{};
 
@@ -60,41 +77,62 @@ core::RotorCommand QuadrotorController::compute_command(
 
     out_min_obstacle_clearance_m = 99.0;
 
-    // 1. Compute standoff pursuit setpoint + desired yaw looking directly at the target
+    if (!is_finite_vec3(drone.pos) || !is_finite_vec3(drone.vel) ||
+        !is_finite_vec3(drone.omega_body) || !is_finite_quat(drone.quat)) {
+        const double hover_t = std::max(0.0, cfg_.mass_kg * cfg_.gravity);
+        const double f_hover = std::clamp(0.25 * hover_t, cfg_.min_motor_thrust_n, cfg_.max_motor_thrust_n);
+        core::RotorCommand safe_cmd{};
+        safe_cmd.collective_thrust_n = hover_t;
+        safe_cmd.motor_thrusts_n = {f_hover, f_hover, f_hover, f_hover};
+        return safe_cmd;
+    }
+
+    const core::Quat q_norm = normalize_quat_or_identity(drone.quat);
+    const bool target_ok = target.valid && is_finite_vec3(target.pos_world) && is_finite_vec3(target.vel_world);
+
+    // 1. Compute standoff pursuit setpoint, desired yaw, and LOS yaw-rate feedforward
     core::Vec3 desired_pos{drone.pos.x, drone.pos.y, cfg_.cruise_altitude_m};
     core::Vec3 desired_vel{0.0, 0.0, 0.0};
-    double desired_yaw = drone.quat.to_euler_zyx().z;
+    double desired_yaw = q_norm.to_euler_zyx().z;
+    double desired_yaw_rate = 0.0;
+    core::Vec3 goal_dir_xy{0.0, 0.0, 0.0};
+    bool has_goal_dir = false;
 
-    if (target.valid) {
+    if (target_ok) {
         const core::Vec3 to_target{
             target.pos_world.x - drone.pos.x,
             target.pos_world.y - drone.pos.y,
             0.0};
         const double dist_xy = to_target.norm_xy();
-        desired_yaw = std::atan2(to_target.y, to_target.x);
-
         if (dist_xy > 1e-3) {
-            const core::Vec3 unit_to_target = to_target / dist_xy;
-            desired_pos.x = target.pos_world.x - unit_to_target.x * cfg_.standoff_distance_m;
-            desired_pos.y = target.pos_world.y - unit_to_target.y * cfg_.standoff_distance_m;
+            desired_yaw = std::atan2(to_target.y, to_target.x);
+            goal_dir_xy = to_target / dist_xy;
+            has_goal_dir = true;
+
+            desired_pos.x = target.pos_world.x - goal_dir_xy.x * cfg_.standoff_distance_m;
+            desired_pos.y = target.pos_world.y - goal_dir_xy.y * cfg_.standoff_distance_m;
+
+            // Analytical line-of-sight bearing angular rate: psi_dot = (dx * dvy - dy * dvx) / r^2
+            const double rel_vx = target.vel_world.x - drone.vel.x;
+            const double rel_vy = target.vel_world.y - drone.vel.y;
+            const double denom_sq = to_target.x * to_target.x + to_target.y * to_target.y + 0.04;
+            const double taper = std::clamp(dist_xy / 0.6, 0.0, 1.0);
+            const double raw_yaw_rate = taper * (to_target.x * rel_vy - to_target.y * rel_vx) / denom_sq;
+            if (cfg_.max_yaw_rate_rad_s > 0.0) {
+                desired_yaw_rate = std::clamp(raw_yaw_rate, -cfg_.max_yaw_rate_rad_s, cfg_.max_yaw_rate_rad_s);
+            }
         }
         desired_pos.z = std::clamp(target.pos_world.z + 0.25, 1.10, 2.20);
-        desired_vel = {target.vel_world.x * 0.90, target.vel_world.y * 0.90, target.vel_world.z * 0.80};
+        desired_vel = {
+            target.vel_world.x * cfg_.vel_ff_gain_xy,
+            target.vel_world.y * cfg_.vel_ff_gain_xy,
+            target.vel_world.z * cfg_.vel_ff_gain_z};
     }
 
-    // 2. Artificial Potential Field repulsive + tangential vortex acceleration from cylindrical obstacles
+    // 2. Artificial Potential Field repulsive + velocity braking + tangential vortex acceleration
     core::Vec3 accel_repulsive{0.0, 0.0, 0.0};
-    core::Vec3 goal_dir_xy{0.0, 0.0, 0.0};
-    bool has_goal_dir = false;
-    if (target.valid) {
-        const core::Vec3 to_target{target.pos_world.x - drone.pos.x, target.pos_world.y - drone.pos.y, 0.0};
-        const double d_goal = to_target.norm_xy();
-        if (d_goal > 1e-3) {
-            goal_dir_xy = to_target / d_goal;
-            has_goal_dir = true;
-        }
-    }
-
+    double max_inward_inhibit = 0.0;
+    core::Vec3 inhibit_normal{0.0, 0.0, 0.0};
     for (std::size_t i = 0; i < num_obstacles; ++i) {
         const double dx = drone.pos.x - obstacles[i].x;
         const double dy = drone.pos.y - obstacles[i].y;
@@ -102,26 +140,54 @@ core::RotorCommand QuadrotorController::compute_command(
         const double surface_dist = std::max(0.05, center_dist - obstacles[i].radius);
         out_min_obstacle_clearance_m = std::min(out_min_obstacle_clearance_m, surface_dist);
 
-        if (surface_dist < cfg_.obstacle_influence_m && center_dist > 1e-4) {
-            const double inv_d = 1.0 / surface_dist;
-            const double inv_d0 = 1.0 / cfg_.obstacle_influence_m;
-            const double mag = std::min(
-                6.0, cfg_.obstacle_gain * (inv_d - inv_d0) * (inv_d * inv_d));
+        if (center_dist > 1e-4) {
             const double rx_hat = dx / center_dist;
             const double ry_hat = dy / center_dist;
-            accel_repulsive.x += mag * rx_hat;
-            accel_repulsive.y += mag * ry_hat;
+            const double v_approach = -(drone.vel.x * rx_hat + drone.vel.y * ry_hat);
+            const double brake_horizon = cfg_.obstacle_influence_m +
+                ((cfg_.obstacle_vel_gain > 0.0 && v_approach > 0.0) ? std::min(1.5, 0.35 * v_approach) : 0.0);
 
-            // Add tangential vortex curl when obstacle lies ahead along target bearing,
-            // breaking collinear saddle points / local minima.
-            if (has_goal_dir && cfg_.obstacle_vortex_ratio > 0.0) {
-                const double approach_dot = rx_hat * goal_dir_xy.x + ry_hat * goal_dir_xy.y;
-                if (approach_dot < 0.0) {
-                    const double ccw_dot = (-ry_hat) * goal_dir_xy.x + rx_hat * goal_dir_xy.y;
-                    const double sign = (ccw_dot >= 0.0) ? 1.0 : -1.0;
-                    const double vortex_mag = cfg_.obstacle_vortex_ratio * mag * (-approach_dot);
-                    accel_repulsive.x += vortex_mag * sign * (-ry_hat);
-                    accel_repulsive.y += vortex_mag * sign * rx_hat;
+            if (surface_dist < brake_horizon) {
+                const double inv_d = 1.0 / surface_dist;
+                const double inv_d0 = 1.0 / cfg_.obstacle_influence_m;
+                const double static_mag = (surface_dist < cfg_.obstacle_influence_m)
+                                              ? std::min(6.0, cfg_.obstacle_gain * (inv_d - inv_d0) * (inv_d * inv_d))
+                                              : 0.0;
+                accel_repulsive.x += static_mag * rx_hat;
+                accel_repulsive.y += static_mag * ry_hat;
+
+                double total_radial_mag = static_mag;
+                // Radial approach velocity braking & inward command barrier inside dynamic horizon
+                if (cfg_.obstacle_vel_gain > 0.0 && v_approach > 0.0) {
+                    const double inv_db = 1.0 / brake_horizon;
+                    const double brake_mag = std::min(
+                        8.0, cfg_.obstacle_vel_gain * v_approach * (1.0 + 0.5 * v_approach) *
+                                 (inv_d - inv_db) * (1.0 + inv_d));
+                    accel_repulsive.x += brake_mag * rx_hat;
+                    accel_repulsive.y += brake_mag * ry_hat;
+                    total_radial_mag += brake_mag;
+
+                    const double margin = 0.35;
+                    const double span = std::max(0.1, brake_horizon - margin);
+                    const double s = std::clamp((surface_dist - margin) / span, 0.0, 1.0);
+                    const double inhibit = 1.0 - s;
+                    if (inhibit > max_inward_inhibit) {
+                        max_inward_inhibit = inhibit;
+                        inhibit_normal = {rx_hat, ry_hat, 0.0};
+                    }
+                }
+
+                // Add tangential vortex curl when obstacle lies ahead along target bearing,
+                // breaking collinear saddle points / local minima.
+                if (has_goal_dir && cfg_.obstacle_vortex_ratio > 0.0 && total_radial_mag > 0.0) {
+                    const double approach_dot = rx_hat * goal_dir_xy.x + ry_hat * goal_dir_xy.y;
+                    if (approach_dot < 0.0) {
+                        const double ccw_dot = (-ry_hat) * goal_dir_xy.x + rx_hat * goal_dir_xy.y;
+                        const double sign = (ccw_dot >= 0.0) ? 1.0 : -1.0;
+                        const double vortex_mag = cfg_.obstacle_vortex_ratio * total_radial_mag * (-approach_dot);
+                        accel_repulsive.x += vortex_mag * sign * (-ry_hat);
+                        accel_repulsive.y += vortex_mag * sign * rx_hat;
+                    }
                 }
             }
         }
@@ -137,6 +203,13 @@ core::RotorCommand QuadrotorController::compute_command(
     if (vel_xy_norm > cfg_.max_vel_xy) {
         vel_cmd.x *= cfg_.max_vel_xy / vel_xy_norm;
         vel_cmd.y *= cfg_.max_vel_xy / vel_xy_norm;
+    }
+    if (max_inward_inhibit > 0.0) {
+        const double inward_cmd = -(vel_cmd.x * inhibit_normal.x + vel_cmd.y * inhibit_normal.y);
+        if (inward_cmd > 0.0) {
+            vel_cmd.x += max_inward_inhibit * inward_cmd * inhibit_normal.x;
+            vel_cmd.y += max_inward_inhibit * inward_cmd * inhibit_normal.y;
+        }
     }
 
     const core::Vec3 dist_ff{
@@ -168,7 +241,7 @@ core::RotorCommand QuadrotorController::compute_command(
     b2d = (b2_norm > 1e-5) ? (b2d / b2_norm) : core::Vec3{-std::sin(desired_yaw), std::cos(desired_yaw), 0.0};
     const core::Vec3 b1d = b2d.cross(b3d);
 
-    const Mat3 R = Mat3::from_quat(drone.quat);
+    const Mat3 R = Mat3::from_quat(q_norm);
     const Mat3 Rd = Mat3::from_columns(b1d, b2d, b3d);
 
     // Collective thrust projected onto current body Z-axis: T = f_world . b3
@@ -187,10 +260,22 @@ core::RotorCommand QuadrotorController::compute_command(
         0.5 * (M[0][2] - M[2][0]),
         0.5 * (M[1][0] - M[0][1])};
 
+    // Map world-Z desired yaw rate into current body frame: Omega_d = R^T * [0, 0, yaw_rate_d]^T
+    const core::Vec3 omega_des_body{
+        R.m[2][0] * desired_yaw_rate,
+        R.m[2][1] * desired_yaw_rate,
+        R.m[2][2] * desired_yaw_rate};
+    const core::Vec3 e_omega = drone.omega_body - omega_des_body;
+    const core::Vec3 Iw{
+        cfg_.inertia_diag_kgm2.x * drone.omega_body.x,
+        cfg_.inertia_diag_kgm2.y * drone.omega_body.y,
+        cfg_.inertia_diag_kgm2.z * drone.omega_body.z};
+    const core::Vec3 coriolis = drone.omega_body.cross(Iw);
+
     const core::Vec3 tau{
-        -cfg_.kr_roll_pitch * e_R.x - cfg_.kw_roll_pitch * drone.omega_body.x,
-        -cfg_.kr_roll_pitch * e_R.y - cfg_.kw_roll_pitch * drone.omega_body.y,
-        -cfg_.kr_yaw * e_R.z - cfg_.kw_yaw * drone.omega_body.z};
+        -cfg_.kr_roll_pitch * e_R.x - cfg_.kw_roll_pitch * e_omega.x + coriolis.x,
+        -cfg_.kr_roll_pitch * e_R.y - cfg_.kw_roll_pitch * e_omega.y + coriolis.y,
+        -cfg_.kr_yaw * e_R.z - cfg_.kw_yaw * e_omega.z + coriolis.z};
 
     // 5. X-Configuration 4-Rotor Control Allocation Mixer
     // Rotor layout in body frame (+X forward, +Y left, +Z up):
