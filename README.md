@@ -38,7 +38,7 @@ Most robotics and computer-vision demos run Python scripts on pre-recorded video
     <td align="center" width="50%">
       <img src="docs/media/drone_pursuit.gif" alt="6-DOF Quadrotor Autonomous Pursuit" width="100%" /><br />
       <strong>6-DOF Quadrotor UAV (<code>--vehicle drone</code>)</strong><br />
-      <sub>Geometric <em>SE(3)</em> attitude control + potential-field obstacle avoidance<br /><strong>0.83 ms p50</strong> · <strong>1,161 Hz</strong> · <strong>0.055 m 3D RMSE</strong></sub>
+      <sub>Geometric <em>SE(3)</em> + LOS yaw-rate FF + Coriolis decoupling + velocity-aware obstacle braking<br /><strong>0.83 ms p50</strong> · <strong>1,161 Hz</strong> · <strong>0.055 m 3D RMSE</strong></sub>
     </td>
     <td align="center" width="50%">
       <img src="docs/media/rover_pursuit.gif" alt="4-Wheel Ackermann Rover Autonomous Pursuit" width="100%" /><br />
@@ -141,8 +141,8 @@ Instead of running OpenCV `cv::resize` + `cv::cvtColor` + `float32` conversion o
     with default bandwidth $k_d = 3.5\text{ rad/s}$ ($\tau \approx 0.29\text{ s}$) and axis ceilings $a_{\max,xy} = 6.0\text{ m/s}^2$, $a_{\max,z} = 5.0\text{ m/s}^2$.
   * **Saturation-Consistent Anti-Windup:** Uses post-desaturation realized rotor thrusts $T_{\text{realized}} = \sum_{i=0}^3 f_i$ and re-anchors the auxiliary state $z_{\text{anchored}} = \hat{a}_{\text{ext}} - k_d v$ at every 200 Hz substep, rejecting sustained 3D wind gusts and `+20%` payload mass mismatches (`&lt; 0.03 m` steady-state hover error) with zero heap allocations.
 * **6-DOF Quadrotor (`controller.cpp`):**
-  * **Geometric $SO(3)$ Attitude Control + Disturbance Feedforward:** Cancels $-\hat{a}_{\text{ext}}$ in the outer-loop acceleration command and tracks standoff pursuit setpoints using $e_R = \frac{1}{2}(R_d^T R - R^T R_d)^\vee$ and body-rate damping.
-  * **Vortex Potential-Field Avoidance:** Combines radial obstacle repulsion with a tangential vortex curl (`obstacle_vortex_ratio = 0.55`) when approaching collinear obstacles to break saddle-point local minima.
+  * **Geometric $SO(3)$ Attitude Control, LOS Yaw-Rate FF &amp; Coriolis Decoupling:** Cancels $-\hat{a}_{\text{ext}}$ in the outer-loop acceleration command with configurable target velocity feedforward (`vel_ff_gain_xy = 0.90`, `vel_ff_gain_z = 0.80`), computes attitude error $e_R = \frac{1}{2}(R_d^T R - R^T R_d)^\vee$, tracks analytical line-of-sight yaw-rate feedforward $\dot{\psi}_d = (\Delta x\,\Delta v_y - \Delta y\,\Delta v_x)/(\Delta x^2 + \Delta y^2)$ (clamped to `max_yaw_rate_rad_s = 2.5 rad/s` and mapped into body frame $\Omega_d = R^T[0, 0, \dot{\psi}_d]^T$), and adds gyroscopic Coriolis decoupling $\omega \times J\omega$.
+  * **Velocity-Aware Obstacle Braking, Inward Barrier &amp; Vortex Curl:** Extends radial repulsion with a dynamic velocity-dependent braking horizon (`obstacle_vel_gain = 1.4`), an inward velocity-command barrier that suppresses thrust toward nearby pillars, tangential vortex curl (`obstacle_vortex_ratio = 0.55`) to escape collinear saddle minima, and non-finite (`NaN`/`Inf`) state safety fallbacks.
   * **Priority-Preserving Rotor Desaturation:** Scales roll/pitch differential only if exceeding half actuator span, shifts collective thrust within `[0.2, 7.5] N` headroom to preserve roll/pitch authority, and clips yaw differential within remaining motor headroom.
 * **4-Wheel Ackermann UGV (`rover_controller.cpp`):**
   * **Velocity-Lead Pure-Pursuit &amp; Vortex Avoidance:** Projects a bounded predictive lead point $\mathbf{p}_{\text{lead}} = \mathbf{p}_t + \tau_{\text{lead}}\mathbf{v}_t$ ($\tau_{\text{lead}} \le 0.35\text{ s}$), blends radial obstacle repulsion with tangential vortex curl (`obstacle_vortex_ratio = 0.65`) and heading-cross symmetry breaking to escape collinear saddles, and computes curvature $\kappa = 2\sin\alpha / L_d$ from the unit steered direction so strong repulsion never dilutes steering authority.
@@ -160,8 +160,8 @@ Every subsystem is covered by standalone C++20/CUDA verification targets wired i
 | :--- | :--- | :--- |
 | `test_spsc_queue` | `SpscQueueLockFreeTest` | Ring wrap-around bounds + 500,000 concurrent cross-thread lock-free handoffs |
 | `test_kalman_control` | `KalmanAndSe3ControllerTest` | Latency-compensated KF convergence, Euclidean + Mahalanobis $\chi^2$ outlier gating, occlusion coasting, NIS adaptive $Q$, $SE(3)$ hover, tangential vortex deflection, priority-preserving rotor desaturation, and Ackermann inner/outer steering |
-| `test_control_telemetry` | `ControlTelemetryAndClosedLoopTest` | $SO(3)$ axis-angle / gimbal-lock round-trips, `TelemetryRecorder` p50/p99 &amp; CSV export, 10k-step KF stability, 6-DOF closed-loop pursuit, Ackermann velocity-lead / vortex saddle escape / centripetal cornering limits, `DisturbanceObserver3D` wind + `+20%` payload mass rejection, and 50k-iteration pipeline latency benchmark |
-| `test_realtime_invariants` | `RealtimeFlightLoopInvariantsTest` | Global `operator new` trap proving zero heap allocations across the full 200 Hz closed-loop flight &amp; rover hot path, `DisturbanceObserver3D` Bode/frequency response &amp; anti-windup saturation consistency, and latency percentile monotonicity |
+| `test_control_telemetry` | `ControlTelemetryAndClosedLoopTest` | $SO(3)$ axis-angle / gimbal-lock round-trips, `TelemetryRecorder` p50/p99 &amp; CSV export, 10k-step KF stability, 6-DOF closed-loop pursuit with LOS yaw-rate FF / Coriolis decoupling / velocity-aware obstacle braking / non-finite guards, Ackermann velocity-lead / vortex saddle escape / centripetal cornering limits, `DisturbanceObserver3D` wind + `+20%` payload mass rejection, and 50k-iteration pipeline latency benchmark |
+| `test_realtime_invariants` | `RealtimeFlightLoopInvariantsTest` | Global `operator new` trap proving zero heap allocations across the full 200 Hz closed-loop flight &amp; rover hot path (including NEON identity/2x2/bilinear preprocess, obstacle braking, LOS yaw-rate FF, Coriolis decoupling, and non-finite safety fallback), `DisturbanceObserver3D` Bode/frequency response &amp; anti-windup saturation consistency, and latency percentile monotonicity |
 | `test_estimation_and_benchmarks` | `EstimationNumericalAndMicrobenchTest` | Exact 6x6 matrix parity for latency-compensated Kalman Joseph updates, Monte Carlo NIS $\chi^2$ calibration, `OrtBackend::Stats` 512-sample ring-buffer wraparound &amp; percentiles, and per-stage latency microbenchmarks |
 | `test_letterbox_decode` | `LetterboxAndDecodeParityTest` | Aspect-preserving letterbox NCHW layout, NEON vs. scalar anchor-free grid encode/decode round-trip (`< 1e-3 px`), `CpuPreprocessPlan` identity-copy / exact 2x2 NEON box / general LUT parity (`< 1e-5` across aspect ratios), and LUT vs. scalar microbenchmark |
 | `test_ort_backend` | `OrtZeroAllocBackendTest` | Pre-bound `Ort::IoBinding` zero-alloc inference determinism, `OrtBackend::Stats` rolling `p50`/`p95`/`p99`, Chrome-trace `ProfileReport` hotspot &amp; EP offload parsing, and dynamic resolution recovery across CPU and Apple CoreML |
@@ -190,6 +190,9 @@ bash scripts/setup_mac.sh
 # Launch live interactive 3D autonomous pursuit (--vehicle rover or --vehicle drone)
 ./build/aegis_rt --vehicle rover --backend ort-coreml --frames 1200 --gui
 ./build/aegis_rt --vehicle drone --backend ort-coreml --frames 1200 --gui
+
+# Profile ORT operator hotspots & EP offload % (prints rolling p50/p95/p99 + Chrome-trace summary)
+./build/aegis_rt --vehicle drone --backend ort-coreml --frames 300 --profile
 ```
 
 ### Linux Cloud GPU (CUDA 12 + TensorRT 10 + Nsight Systems)

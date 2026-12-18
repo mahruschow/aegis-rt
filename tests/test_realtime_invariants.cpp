@@ -174,8 +174,12 @@ void test_zero_heap_allocations_in_flight_loop() {
     core::TelemetryRecorder recorder(256, 16666.7);
 
     backends::CpuPreprocessPlan plan_2x(640, 480, 320, 320);
+    backends::CpuPreprocessPlan plan_id(320, 320, 320, 320);
     backends::CpuPreprocessPlan plan_gen(1280, 720, 416, 416);
+    AEGIS_REQUIRE(plan_2x.is_exact_2x_box());
+    AEGIS_REQUIRE(plan_id.is_identity_copy());
     std::vector<uint8_t> rgb_640(640 * 480 * 3, 120);
+    std::vector<uint8_t> rgb_320(320 * 320 * 3, 108);
     std::vector<uint8_t> rgb_720(1280 * 720 * 3, 95);
     std::vector<float> nchw_320(3 * 320 * 320, 0.0f);
     std::vector<float> nchw_416(3 * 416 * 416, 0.0f);
@@ -183,14 +187,15 @@ void test_zero_heap_allocations_in_flight_loop() {
     det_grid[0 * 400 + 210] = logit(0.92f);
 
     const std::array<control::ObstacleCylinder, 3> obstacles{{
-        {1.8, 0.5, 0.35},
+        {1.15, 0.10, 0.35},  // Inside dynamic braking horizon for velocity-aware braking + vortex
         {3.5, -1.0, 0.40},
         {5.0, 1.2, 0.30},
     }};
 
     core::DroneState drone{};
-    drone.pos = {0.1, -0.2, 1.55};
-    drone.vel = {0.8, 0.2, -0.05};
+    drone.pos = {0.1, -0.05, 1.55};
+    drone.vel = {2.4, 0.3, -0.05};
+    drone.omega_body = {0.45, -0.35, 1.10};  // Non-zero rates to exercise Coriolis decoupling
     drone.quat = quat_from_euler_zyx(0.06, -0.09, 0.35);
 
     uint64_t ts_ns = 1'000'000'000ULL;
@@ -209,7 +214,7 @@ void test_zero_heap_allocations_in_flight_loop() {
             desc.sequence_id = static_cast<uint64_t>(i);
             desc.capture_timestamp_ns = ts_ns - 4'000'000ULL;
             desc.drone_state = drone;
-            desc.gt_target_pos_world = {3.2, 0.4, 1.3};
+            desc.gt_target_pos_world = {3.2, 0.4 + 0.01 * (i & 31), 1.3};
 
             AEGIS_REQUIRE(frame_queue.try_push(desc));
             core::FrameDescriptor popped{};
@@ -217,6 +222,7 @@ void test_zero_heap_allocations_in_flight_loop() {
 
             plan_2x.execute(rgb_640.data(), nchw_320.data());
             if ((i & 7) == 0) {
+                plan_id.execute(rgb_320.data(), nchw_320.data());
                 plan_gen.execute(rgb_720.data(), nchw_416.data());
             }
             const auto det = backends::decode_anchor_free_grid(
@@ -224,12 +230,13 @@ void test_zero_heap_allocations_in_flight_loop() {
 
             kf.predict(0.005);
             kf.update_with_latency_compensation(
-                {3.2 + 0.002 * (i & 15), 0.4, 1.3},
+                {3.2 + 0.002 * (i & 15), 0.4 + 0.01 * (i & 31), 1.3},
                 det.valid ? static_cast<double>(det.confidence) : 0.9,
                 popped.capture_timestamp_ns,
                 ts_ns);
 
-            const auto est = kf.estimate();
+            auto est = kf.estimate();
+            est.vel_world = {0.5, 2.2, 0.1};  // Agile target velocity for LOS yaw-rate FF
             const auto dist_ff = dob.estimate(popped.drone_state);
 
             double clr_d = 0.0;
@@ -248,6 +255,14 @@ void test_zero_heap_allocations_in_flight_loop() {
 
             sink += d_cmd.motor_thrusts_n[0] + r_cmd.motor_thrusts_n[0] + nchw_320[0];
         }
+
+        // Verify non-finite emergency safety fallback is also strictly zero-allocation
+        core::DroneState bad_drone = drone;
+        bad_drone.pos.x = std::numeric_limits<double>::quiet_NaN();
+        double bad_clr = 0.0;
+        const auto safe_cmd = drone_ctrl.compute_command(
+            bad_drone, kf.estimate(), obstacles.data(), obstacles.size(), bad_clr);
+        AEGIS_REQUIRE(std::isfinite(safe_cmd.motor_thrusts_n[0]));
 
         AEGIS_REQUIRE(guard.count() == 0);
         AEGIS_REQUIRE(guard.bytes() == 0);

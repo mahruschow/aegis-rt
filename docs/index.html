@@ -215,7 +215,8 @@
             <h3 id="veh-title" style="font-size:1.3rem; margin-bottom:0.5rem;">Geometric SE(3) Aerial Pursuit</h3>
             <p id="veh-desc" style="color:var(--muted); font-size:0.95rem;">
               Tracks an agile 3D figure-8 target beacon weaving through cylindrical pillars using pure neural-network
-              vision, linearized RGB-D depth back-projection, a latency-compensated 6-state Kalman filter, and X-frame 4-rotor allocation.
+              vision, linearized RGB-D depth back-projection, a latency-compensated 6-state Kalman filter, analytical LOS
+              yaw-rate feedforward with Coriolis decoupling, velocity-aware obstacle braking, and X-frame 4-rotor allocation.
             </p>
             <div class="stat-grid">
               <div class="stat-box"><div id="st-lat" class="stat-val">0.83 ms</div><div class="stat-lbl">End-to-End p50</div></div>
@@ -266,14 +267,16 @@
         <p style="color:var(--muted); margin-bottom:1rem;">
           Explore the exact real-time algorithms running inside <code>src/control/</code>: switch between the
           <strong>Tangential Vortex Potential-Field Avoidance</strong> simulator, the <strong>Adaptive NIS Kalman Tracker</strong>,
-          the <strong>Momentum-Based 3D Disturbance Observer (Wind &amp; Mass Rejection)</strong>, and the
-          <strong>Ackermann Rover Velocity-Lead &amp; Centripetal Cornering Lab</strong>.
+          the <strong>Momentum-Based 3D Disturbance Observer (Wind &amp; Mass Rejection)</strong>, the
+          <strong>Ackermann Rover Velocity-Lead &amp; Centripetal Cornering Lab</strong>, and the
+          <strong>SE(3) LOS Yaw-Rate Feedforward &amp; Velocity-Aware Obstacle Braking Lab</strong>.
         </p>
         <div class="tabs" id="tabs-lab">
           <button class="tab-btn active" onclick="setLabMode('vortex', this)">1. Vortex Potential-Field Pursuit</button>
           <button class="tab-btn" onclick="setLabMode('kalman', this)">2. Adaptive NIS Kalman &amp; Outlier Gate</button>
           <button class="tab-btn" onclick="setLabMode('dob', this)">3. 3D Disturbance Observer (Wind &amp; Mass)</button>
           <button class="tab-btn" onclick="setLabMode('rover', this)">4. Ackermann Velocity-Lead &amp; Cornering</button>
+          <button class="tab-btn" onclick="setLabMode('se3', this)">5. SE(3) LOS Yaw &amp; Obstacle Braking</button>
         </div>
 
         <div id="lab-vortex" class="lab-grid">
@@ -390,6 +393,36 @@
           </div>
         </div>
 
+        <div id="lab-se3" class="lab-grid" style="display:none;">
+          <canvas id="canvas-se3" class="lab-canvas" width="640" height="400"></canvas>
+          <div class="control-panel">
+            <div class="slider-group">
+              <div class="slider-hdr"><span>Radial Braking Gain (k<sub>v,obs</sub>)</span><strong id="val-se3-brake">1.40</strong></div>
+              <input id="sl-se3-brake" type="range" min="0.0" max="2.5" step="0.1" value="1.4" />
+              <p style="font-size:0.78rem; color:var(--muted); margin-top:0.35rem;">
+                Matches <code>obstacle_vel_gain</code> in <code>controller.hpp</code>: expands the braking horizon dynamically with approach speed and applies an inward velocity barrier.
+              </p>
+            </div>
+            <div class="slider-group">
+              <div class="slider-hdr"><span>LOS Yaw-Rate FF Ceiling (&psi;&#775;<sub>max</sub>)</span><strong id="val-se3-yaw">2.50 rad/s</strong></div>
+              <input id="sl-se3-yaw" type="range" min="0.0" max="3.5" step="0.25" value="2.5" />
+              <p style="font-size:0.78rem; color:var(--muted); margin-top:0.35rem;">
+                Set to <code>0.00</code> to disable analytical <code>&psi;&#775;<sub>d</sub> = (&Delta;x&Delta;v<sub>y</sub> - &Delta;y&Delta;v<sub>x</sub>)/r&sup2;</code> and observe camera FOV lag on agile targets.
+              </p>
+            </div>
+            <div class="stat-grid" style="margin-top:0;">
+              <div class="stat-box"><div id="s-yaw-err" class="stat-val">0.8&deg;</div><div class="stat-lbl">LOS Yaw Error</div></div>
+              <div class="stat-box"><div id="s-yaw-ff" class="stat-val">1.42 rad/s</div><div class="stat-lbl">LOS Yaw-Rate FF</div></div>
+              <div class="stat-box"><div id="s-brake" class="stat-val">0.00 m/s&sup2;</div><div class="stat-lbl">Radial Braking</div></div>
+              <div class="stat-box"><div id="s-clear" class="stat-val">1.25 m</div><div class="stat-lbl">Min Clearance</div></div>
+            </div>
+            <div class="action-row">
+              <button class="action-btn warn" onclick="resetSe3Sim('charge')">High-Speed Pillar Charge</button>
+              <button class="action-btn" onclick="resetSe3Sim('orbit')">Agile Orbit Lock</button>
+            </div>
+          </div>
+        </div>
+
         <div class="math-grid">
           <div class="math-card">
             <h4>Latency-Compensated Joseph KF</h4>
@@ -402,9 +435,9 @@
             <div class="eq">&acirc; = clamp(z + k&#7496;&middot;v, &plusmn;a&#8344;),  &#380; = -k&#7496;(a&#7504;&#7506;&#7496; + &acirc;)</div>
           </div>
           <div class="math-card">
-            <h4>Geometric SE(3) + Desaturation</h4>
-            <p>Maps desired thrust vector onto SO(3) attitude error and preserves roll/pitch authority before collective/yaw clamping.</p>
-            <div class="eq">e&#7523; = &frac12;(R&#7496;&#7488;R - R&#7488;R&#7496;)&or;,  f&#7522; &isin; [0.2, 7.5] N</div>
+            <h4>Geometric SE(3), LOS Yaw FF &amp; Braking</h4>
+            <p>Maps thrust onto SO(3) with analytical LOS yaw-rate feedforward, Coriolis decoupling, velocity-aware obstacle braking, and priority rotor desaturation.</p>
+            <div class="eq">&tau; = -K&#7523;e&#7523; - K&#8343;(&omega;-&Omega;&#7496;) + &omega;&times;J&omega;,  &psi;&#775;&#7496; = (&Delta;x&Delta;v&#7527;-&Delta;y&Delta;v&#8339;)/r&sup2;</div>
           </div>
           <div class="math-card">
             <h4>Ackermann Velocity-Lead &amp; Cornering</h4>
@@ -516,6 +549,7 @@
       document.getElementById('lab-kalman').style.display = (mode === 'kalman') ? 'grid' : 'none';
       document.getElementById('lab-dob').style.display = (mode === 'dob') ? 'grid' : 'none';
       document.getElementById('lab-rover').style.display = (mode === 'rover') ? 'grid' : 'none';
+      document.getElementById('lab-se3').style.display = (mode === 'se3') ? 'grid' : 'none';
     }
 
     // 1. Vortex Potential-Field Simulator (mirrors QuadrotorController::compute_command)
@@ -1469,21 +1503,314 @@
       rCtx.fillText("Red: Target  |  Amber +: Velocity-Lead Aim  |  Green: Cruise  |  Cyan: Centripetal Cap Active", 16, 20);
     }
 
+    // --- Lab 5: SE(3) LOS Yaw-Rate Feedforward & Velocity-Aware Obstacle Braking ---
+    const sCanvas = document.getElementById('canvas-se3');
+    const sCtx = sCanvas.getContext('2d');
+    let sSim = {};
+
+    function updateSe3Labels() {
+      document.getElementById('val-se3-brake').textContent = parseFloat(document.getElementById('sl-se3-brake').value).toFixed(2);
+      document.getElementById('val-se3-yaw').textContent = parseFloat(document.getElementById('sl-se3-yaw').value).toFixed(2) + " rad/s";
+    }
+    document.getElementById('sl-se3-brake').addEventListener('input', updateSe3Labels);
+    document.getElementById('sl-se3-yaw').addEventListener('input', updateSe3Labels);
+
+    function resetSe3Sim(scenario) {
+      if (scenario === 'charge') {
+        sSim = {
+          scenario,
+          t: 0,
+          drone: { x: -3.2, y: 0.06, vx: 3.8, vy: 0.0, yaw: 0.0, omegaZ: 0.0, trail: [] },
+          target: { x: 2.8, y: 0.0, vx: 0.0, vy: 0.0 },
+          obstacles: [{ x: -0.4, y: 0.0, r: 0.42 }, { x: 1.0, y: 1.45, r: 0.36 }],
+          brakeMag: 0,
+          brakeHorizon: 1.35,
+          yawRateFF: 0,
+          yawErrDeg: 0,
+          minClear: 2.38,
+          inhibitActive: false
+        };
+      } else {
+        sSim = {
+          scenario: 'orbit',
+          t: 0,
+          drone: { x: -1.6, y: 0.0, vx: 0.0, vy: 0.0, yaw: 0.0, omegaZ: 0.0, trail: [] },
+          target: { x: 1.6, y: 0.0, vx: 0.0, vy: 2.4 },
+          obstacles: [{ x: 0.0, y: 0.0, r: 0.40 }],
+          brakeMag: 0,
+          brakeHorizon: 1.35,
+          yawRateFF: 0,
+          yawErrDeg: 0,
+          minClear: 1.20,
+          inhibitActive: false
+        };
+      }
+    }
+
+    function wrapAngle(a) {
+      while (a > Math.PI) a -= 2 * Math.PI;
+      while (a < -Math.PI) a += 2 * Math.PI;
+      return a;
+    }
+
+    function stepSe3Sim(dt) {
+      const kBrake = parseFloat(document.getElementById('sl-se3-brake').value);
+      const maxYawRate = parseFloat(document.getElementById('sl-se3-yaw').value);
+      const d = sSim.drone;
+      const tg = sSim.target;
+      sSim.t += dt;
+
+      if (sSim.scenario === 'orbit') {
+        const wOrb = 1.35;
+        const R = 1.95;
+        tg.x = R * Math.cos(wOrb * sSim.t);
+        tg.y = 0.85 * R * Math.sin(wOrb * sSim.t);
+        tg.vx = -R * wOrb * Math.sin(wOrb * sSim.t);
+        tg.vy = 0.85 * R * wOrb * Math.cos(wOrb * sSim.t);
+      } else {
+        tg.x = 2.8;
+        tg.y = 0.45 * Math.sin(0.9 * sSim.t);
+        tg.vx = 0.0;
+        tg.vy = 0.45 * 0.9 * Math.cos(0.9 * sSim.t);
+      }
+
+      const dx = tg.x - d.x, dy = tg.y - d.y;
+      const rSq = dx * dx + dy * dy;
+      const r = Math.max(0.15, Math.sqrt(rSq));
+      const ux = dx / r, uy = dy / r;
+
+      // Standoff setpoint + velocity feedforward (vel_ff_gain_xy = 0.90)
+      const standoff = 2.2;
+      const spX = tg.x - standoff * ux;
+      const spY = tg.y - standoff * uy;
+      let vCmdX = 2.4 * (spX - d.x) + 0.90 * tg.vx;
+      let vCmdY = 2.4 * (spY - d.y) + 0.90 * tg.vy;
+      const vCmdNorm = Math.hypot(vCmdX, vCmdY);
+      if (vCmdNorm > 4.5) {
+        vCmdX *= 4.5 / vCmdNorm;
+        vCmdY *= 4.5 / vCmdNorm;
+      }
+
+      // Velocity-aware obstacle braking + dynamic horizon + inward command barrier + vortex curl
+      let repX = 0, repY = 0;
+      let minClear = 99.0;
+      let maxBrake = 0.0;
+      let maxHorizon = 1.35;
+      let maxInhibit = 0.0, inhNx = 0.0, inhNy = 0.0;
+      const d0 = 1.35;
+
+      for (const ob of sSim.obstacles) {
+        const rx = d.x - ob.x, ry = d.y - ob.y;
+        const cDist = Math.max(0.08, Math.hypot(rx, ry));
+        const sDist = cDist - ob.r;
+        minClear = Math.min(minClear, sDist);
+        const rxh = rx / cDist, ryh = ry / cDist;
+        const vApproach = -(d.vx * rxh + d.vy * ryh);
+        const brakeHorizon = (kBrake > 0 && vApproach > 0)
+          ? Math.min(2.6, Math.max(d0, d0 + 0.35 * vApproach))
+          : d0;
+        maxHorizon = Math.max(maxHorizon, brakeHorizon);
+
+        if (sDist < brakeHorizon) {
+          const effD = Math.max(0.12, sDist);
+          const invD = 1.0 / effD;
+          const staticMag = (sDist < d0) ? Math.min(6.0, 3.2 * (invD - 1.0 / d0) * invD * invD) : 0.0;
+          let totalRadial = staticMag;
+          repX += staticMag * rxh;
+          repY += staticMag * ryh;
+
+          if (kBrake > 0 && vApproach > 0) {
+            const invDb = 1.0 / brakeHorizon;
+            const brakeMag = Math.min(8.0, kBrake * vApproach * (1.0 + 0.5 * vApproach) * (invD - invDb) * (1.0 + invD));
+            repX += brakeMag * rxh;
+            repY += brakeMag * ryh;
+            totalRadial += brakeMag;
+            maxBrake = Math.max(maxBrake, brakeMag);
+
+            const margin = 0.35;
+            const span = Math.max(0.1, brakeHorizon - margin);
+            const s = clamp((sDist - margin) / span, 0.0, 1.0);
+            const inhibit = 1.0 - s;
+            if (inhibit > maxInhibit) {
+              maxInhibit = inhibit;
+              inhNx = rxh; inhNy = ryh;
+            }
+          }
+
+          if (totalRadial > 0) {
+            const approachDot = rxh * ux + ryh * uy;
+            if (approachDot < 0) {
+              const ccwDot = (-ryh) * ux + rxh * uy;
+              const sign = ccwDot >= 0 ? 1.0 : -1.0;
+              const vMag = 0.55 * totalRadial * (-approachDot);
+              repX += vMag * sign * (-ryh);
+              repY += vMag * sign * rxh;
+            }
+          }
+        }
+      }
+
+      if (maxInhibit > 0) {
+        const inward = -(vCmdX * inhNx + vCmdY * inhNy);
+        if (inward > 0) {
+          vCmdX += maxInhibit * inward * inhNx;
+          vCmdY += maxInhibit * inward * inhNy;
+        }
+      }
+
+      const ax = clamp(2.9 * (vCmdX - d.vx) + repX, -9.0, 9.0);
+      const ay = clamp(2.9 * (vCmdY - d.vy) + repY, -9.0, 9.0);
+      d.vx = clamp(d.vx + ax * dt, -4.5, 4.5);
+      d.vy = clamp(d.vy + ay * dt, -4.5, 4.5);
+      d.x = clamp(d.x + d.vx * dt, -4.0, 4.0);
+      d.y = clamp(d.y + d.vy * dt, -2.3, 2.3);
+
+      // Analytical LOS yaw-rate feedforward: psi_dot_d = (dx*dv_y - dy*dv_x) / r^2
+      const desiredYaw = Math.atan2(dy, dx);
+      const dvx = tg.vx - d.vx, dvy = tg.vy - d.vy;
+      const rawYawFF = (rSq > 0.09) ? ((dx * dvy - dy * dvx) / rSq) : 0.0;
+      const yawFF = (maxYawRate > 0.0) ? clamp(rawYawFF, -maxYawRate, maxYawRate) : 0.0;
+
+      // Second-order yaw attitude dynamics (J_zz = 0.0175, kr_yaw = 1.8, kw_yaw = 0.35)
+      const yawErr = wrapAngle(d.yaw - desiredYaw);
+      const tauZ = -1.8 * yawErr - 0.35 * (d.omegaZ - yawFF);
+      d.omegaZ = clamp(d.omegaZ + (tauZ / 0.14) * dt, -4.5, 4.5);
+      d.yaw = wrapAngle(d.yaw + d.omegaZ * dt);
+
+      d.trail.push({ x: d.x, y: d.y, braking: maxBrake > 0.4 || maxInhibit > 0.15 });
+      if (d.trail.length > 130) d.trail.shift();
+
+      sSim.brakeMag = maxBrake;
+      sSim.brakeHorizon = maxHorizon;
+      sSim.yawRateFF = yawFF;
+      sSim.yawErrDeg = Math.abs(yawErr) * 180.0 / Math.PI;
+      sSim.minClear = minClear;
+      sSim.inhibitActive = maxInhibit > 0.15;
+
+      if (activeLab === 'se3') {
+        document.getElementById('s-yaw-err').textContent = sSim.yawErrDeg.toFixed(1) + "°";
+        document.getElementById('s-yaw-ff').textContent = sSim.yawRateFF.toFixed(2) + " rad/s";
+        document.getElementById('s-brake').textContent = sSim.brakeMag.toFixed(2) + " m/s²";
+        document.getElementById('s-clear').textContent = sSim.minClear.toFixed(2) + " m";
+      }
+    }
+
+    function drawSe3Sim() {
+      const w = sCanvas.width, h = sCanvas.height;
+      sCtx.clearRect(0, 0, w, h);
+      const scale = 72;
+      const toPx = (wx, wy) => [w * 0.5 + wx * scale, h * 0.5 - wy * scale];
+
+      // Arena grid
+      sCtx.strokeStyle = "rgba(148, 163, 184, 0.08)";
+      sCtx.lineWidth = 1;
+      for (let gx = -4; gx <= 4; gx++) {
+        const [px] = toPx(gx, 0);
+        sCtx.beginPath(); sCtx.moveTo(px, 26); sCtx.lineTo(px, h - 18); sCtx.stroke();
+      }
+      for (let gy = -2; gy <= 2; gy++) {
+        const [, py] = toPx(0, gy);
+        sCtx.beginPath(); sCtx.moveTo(16, py); sCtx.lineTo(w - 16, py); sCtx.stroke();
+      }
+
+      // Obstacles + dynamic braking horizon ring
+      for (const ob of sSim.obstacles) {
+        const [ox, oy] = toPx(ob.x, ob.y);
+        sCtx.beginPath();
+        sCtx.arc(ox, oy, (ob.r + sSim.brakeHorizon) * scale, 0, Math.PI * 2);
+        sCtx.strokeStyle = sSim.inhibitActive ? "rgba(239, 68, 68, 0.40)" : "rgba(245, 158, 11, 0.22)";
+        sCtx.setLineDash([5, 4]);
+        sCtx.lineWidth = 1.5;
+        sCtx.stroke();
+        sCtx.setLineDash([]);
+
+        sCtx.beginPath();
+        sCtx.arc(ox, oy, ob.r * scale, 0, Math.PI * 2);
+        sCtx.fillStyle = "rgba(100, 116, 139, 0.55)";
+        sCtx.fill();
+        sCtx.strokeStyle = "#94a3b8";
+        sCtx.lineWidth = 1.6;
+        sCtx.stroke();
+      }
+
+      // Drone trail (sky = cruise, rose = radial braking / barrier active)
+      const trail = sSim.drone.trail;
+      for (let i = 1; i < trail.length; ++i) {
+        const [x0, y0] = toPx(trail[i - 1].x, trail[i - 1].y);
+        const [x1, y1] = toPx(trail[i].x, trail[i].y);
+        sCtx.beginPath();
+        sCtx.moveTo(x0, y0);
+        sCtx.lineTo(x1, y1);
+        sCtx.strokeStyle = trail[i].braking ? "rgba(244, 63, 94, 0.85)" : "rgba(56, 189, 248, 0.78)";
+        sCtx.lineWidth = 2.4;
+        sCtx.stroke();
+      }
+
+      // Camera FOV cone along current drone yaw
+      const d = sSim.drone;
+      const [dxPx, dyPx] = toPx(d.x, d.y);
+      const fovHalf = 0.36;
+      const coneLen = 140;
+      sCtx.beginPath();
+      sCtx.moveTo(dxPx, dyPx);
+      sCtx.arc(dxPx, dyPx, coneLen, -d.yaw - fovHalf, -d.yaw + fovHalf);
+      sCtx.closePath();
+      sCtx.fillStyle = (sSim.yawErrDeg < 10.0) ? "rgba(16, 185, 129, 0.14)" : "rgba(245, 158, 11, 0.18)";
+      sCtx.fill();
+
+      // LOS line to target
+      const [txPx, tyPx] = toPx(sSim.target.x, sSim.target.y);
+      sCtx.beginPath();
+      sCtx.moveTo(dxPx, dyPx);
+      sCtx.lineTo(txPx, tyPx);
+      sCtx.strokeStyle = "rgba(148, 163, 184, 0.35)";
+      sCtx.setLineDash([4, 4]);
+      sCtx.stroke();
+      sCtx.setLineDash([]);
+
+      // Target beacon
+      sCtx.beginPath();
+      sCtx.arc(txPx, tyPx, 8, 0, Math.PI * 2);
+      sCtx.fillStyle = "#ef4444";
+      sCtx.fill();
+
+      // Quadrotor X-frame icon
+      sCtx.save();
+      sCtx.translate(dxPx, dyPx);
+      sCtx.rotate(-d.yaw);
+      sCtx.strokeStyle = sSim.inhibitActive ? "#f43f5e" : "#38bdf8";
+      sCtx.lineWidth = 2.2;
+      sCtx.beginPath(); sCtx.moveTo(-11, -11); sCtx.lineTo(11, 11); sCtx.stroke();
+      sCtx.beginPath(); sCtx.moveTo(-11, 11); sCtx.lineTo(11, -11); sCtx.stroke();
+      // Forward nose arrow
+      sCtx.fillStyle = "#10b981";
+      sCtx.beginPath(); sCtx.moveTo(15, 0); sCtx.lineTo(7, -5); sCtx.lineTo(7, 5); sCtx.closePath(); sCtx.fill();
+      sCtx.restore();
+
+      sCtx.fillStyle = "#94a3b8";
+      sCtx.font = "11px ui-monospace, monospace";
+      sCtx.fillText("Green Cone: Camera FOV  |  Dashed Ring: Dynamic Brake Horizon  |  Rose Trail: Radial Braking", 16, 20);
+    }
+
     updateDobLabels();
     updateRoverLabels();
+    updateSe3Labels();
     resetVortexSim('collinear');
     resetKalmanSim();
     resetDobSim();
     resetRoverSim('slalom');
+    resetSe3Sim('charge');
     setInterval(() => {
       stepVortexSim(0.03);
       stepKalmanSim(0.033);
       stepDobSim();
       stepRoverSim(0.033);
+      stepSe3Sim(0.033);
       if (activeLab === 'vortex') drawVortexSim();
       else if (activeLab === 'kalman') drawKalmanSim();
       else if (activeLab === 'dob') drawDobSim();
-      else drawRoverSim();
+      else if (activeLab === 'rover') drawRoverSim();
+      else drawSe3Sim();
     }, 33);
   </script>
 </body>

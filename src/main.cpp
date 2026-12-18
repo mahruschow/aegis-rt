@@ -37,9 +37,13 @@ struct CliOptions {
     std::string backend{"ort-cpu"};
     std::string csv_out{};
     std::string dump_dataset_dir{};
+    std::string profile_prefix{"aegis_ort_profile"};
     int num_frames{600};
+    int ort_threads{2};
     bool gui{false};
     bool jetson_zerocopy{false};
+    bool enable_ort_profile{false};
+    bool enable_io_binding{true};
 };
 
 CliOptions parse_args(int argc, char** argv) {
@@ -61,12 +65,20 @@ CliOptions parse_args(int argc, char** argv) {
         else if (arg == "--csv") opts.csv_out = next_val();
         else if (arg == "--dump-dataset") opts.dump_dataset_dir = next_val();
         else if (arg == "--frames") opts.num_frames = std::stoi(next_val());
+        else if (arg == "--threads") opts.ort_threads = std::max(1, std::stoi(next_val()));
+        else if (arg == "--profile") opts.enable_ort_profile = true;
+        else if (arg == "--profile-prefix") {
+            opts.enable_ort_profile = true;
+            opts.profile_prefix = next_val();
+        }
+        else if (arg == "--no-io-binding") opts.enable_io_binding = false;
         else if (arg == "--gui") opts.gui = true;
         else if (arg == "--jetson-zerocopy") opts.jetson_zerocopy = true;
         else if (arg == "--help" || arg == "-h") {
             std::cout << "Usage: aegis_rt [--vehicle rover|drone] [--backend gt|ort-cpu|ort-coreml|ort-cuda|trt-fp32|trt-fp16|trt-int8]\n"
                       << "                [--frames N] [--scene XML] [--model ONNX] [--csv OUT.csv]\n"
-                      << "                [--dump-dataset DIR] [--gui] [--jetson-zerocopy]\n";
+                      << "                [--dump-dataset DIR] [--threads N] [--profile] [--profile-prefix PREFIX]\n"
+                      << "                [--no-io-binding] [--gui] [--jetson-zerocopy]\n";
             std::exit(0);
         }
     }
@@ -122,14 +134,23 @@ std::unique_ptr<aegis::backends::IPerceptionBackend> create_backend(const CliOpt
     if (opts.backend == "gt") {
         return nullptr;
     }
+    auto make_ort_opts = [&](OrtBackend::ExecutionProvider provider) {
+        OrtBackend::Options ort_opts{};
+        ort_opts.provider = provider;
+        ort_opts.intra_op_threads = opts.ort_threads;
+        ort_opts.enable_io_binding = opts.enable_io_binding;
+        ort_opts.enable_profiling = opts.enable_ort_profile;
+        ort_opts.profile_prefix = opts.profile_prefix;
+        return ort_opts;
+    };
     if (opts.backend == "ort-cpu") {
-        return std::make_unique<OrtBackend>(opts.model_path, OrtBackend::ExecutionProvider::kCpu);
+        return std::make_unique<OrtBackend>(opts.model_path, make_ort_opts(OrtBackend::ExecutionProvider::kCpu));
     }
     if (opts.backend == "ort-coreml") {
-        return std::make_unique<OrtBackend>(opts.model_path, OrtBackend::ExecutionProvider::kCoreML);
+        return std::make_unique<OrtBackend>(opts.model_path, make_ort_opts(OrtBackend::ExecutionProvider::kCoreML));
     }
     if (opts.backend == "ort-cuda") {
-        return std::make_unique<OrtBackend>(opts.model_path, OrtBackend::ExecutionProvider::kCuda);
+        return std::make_unique<OrtBackend>(opts.model_path, make_ort_opts(OrtBackend::ExecutionProvider::kCuda));
     }
 #if defined(AEGIS_ENABLE_TENSORRT)
     if (opts.backend == "trt-fp32") {
@@ -347,6 +368,28 @@ int main(int argc, char** argv) {
         perception_worker.join();
 
         telemetry.print_summary(backend_label);
+        if (auto* ort_backend = dynamic_cast<aegis::backends::OrtBackend*>(backend.get())) {
+            const auto& st = ort_backend->stats();
+            const auto pre_p = st.preprocess_percentiles();
+            const auto inf_p = st.inference_percentiles();
+            std::cout << "[ORT] IoBinding=" << (ort_backend->io_binding_active() ? "ON" : "OFF")
+                      << " | PreprocessPath="
+                      << (ort_backend->is_identity_preprocess()
+                              ? "NEON-Identity"
+                              : (ort_backend->is_exact_2x_preprocess() ? "NEON-2x2-Box" : "LUT-Bilinear"))
+                      << " | Window=" << inf_p.sample_count << "\n"
+                      << std::fixed << std::setprecision(3)
+                      << "[ORT] Preprocess (ms): p50=" << (pre_p.p50_us * 1e-3)
+                      << "  p95=" << (pre_p.p95_us * 1e-3)
+                      << "  p99=" << (pre_p.p99_us * 1e-3) << "\n"
+                      << "[ORT] Inference  (ms): p50=" << (inf_p.p50_us * 1e-3)
+                      << "  p95=" << (inf_p.p95_us * 1e-3)
+                      << "  p99=" << (inf_p.p99_us * 1e-3) << "\n";
+            if (opts.enable_ort_profile) {
+                const auto report = ort_backend->end_profiling_report();
+                std::cout << report.format_summary() << "\n";
+            }
+        }
         if (!opts.csv_out.empty()) {
             std::filesystem::create_directories(std::filesystem::path(opts.csv_out).parent_path());
             if (telemetry.export_csv(opts.csv_out)) {
