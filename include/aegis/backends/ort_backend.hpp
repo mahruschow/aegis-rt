@@ -86,6 +86,8 @@ public:
         std::size_t window_cursor{0};
         std::array<double, kLatencyWindowSize> preprocess_window_us{};
         std::array<double, kLatencyWindowSize> inference_window_us{};
+        std::array<double, kLatencyWindowSize> decode_window_us{};
+        std::array<double, kLatencyWindowSize> total_window_us{};
 
         void record_sample(double pre_us, double inf_us, double dec_us) noexcept;
 
@@ -98,9 +100,17 @@ public:
         [[nodiscard]] double mean_decode_us() const noexcept {
             return inference_count ? (sum_decode_us / static_cast<double>(inference_count)) : 0.0;
         }
+        [[nodiscard]] double mean_total_us() const noexcept {
+            return inference_count
+                       ? ((sum_preprocess_us + sum_inference_us + sum_decode_us) /
+                          static_cast<double>(inference_count))
+                       : 0.0;
+        }
 
         [[nodiscard]] LatencyPercentiles inference_percentiles() const noexcept;
         [[nodiscard]] LatencyPercentiles preprocess_percentiles() const noexcept;
+        [[nodiscard]] LatencyPercentiles decode_percentiles() const noexcept;
+        [[nodiscard]] LatencyPercentiles total_percentiles() const noexcept;
     };
 
     struct OperatorProfile {
@@ -115,12 +125,23 @@ public:
         }
     };
 
+    struct ProviderProfile {
+        std::string provider;
+        std::uint64_t node_calls{0};
+        double total_us{0.0};
+        double max_us{0.0};
+    };
+
     struct ProfileReport {
         std::string profile_json_path;
         std::uint64_t session_runs{0};
         double total_session_us{0.0};
         double total_node_us{0.0};
+        double ep_offload_us{0.0};
+        double cpu_fallback_us{0.0};
+        double session_overhead_us{0.0};
         double ep_offload_pct{0.0};
+        std::vector<ProviderProfile> providers;
         std::vector<OperatorProfile> operators;
 
         [[nodiscard]] std::string format_summary(std::size_t top_n = 8) const;
@@ -152,6 +173,9 @@ public:
     }
     [[nodiscard]] bool is_identity_preprocess() const noexcept {
         return preprocess_plan_.is_identity_copy();
+    }
+    [[nodiscard]] bool is_unscaled_preprocess() const noexcept {
+        return preprocess_plan_.is_unscaled_copy();
     }
     [[nodiscard]] bool io_binding_active() const noexcept {
         return io_binding_active_;

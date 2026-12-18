@@ -48,8 +48,10 @@ struct LetterboxMeta {
  * Hoists all floating-point coordinate mapping, clamping, and floor operations out of the
  * per-pixel loop into Structure-of-Arrays (SoA) 1D lookup tables, folds `1/255` scaling into
  * vertical weights, uses `std::fill_n` for SIMD-vectorizable letterbox border fills, and
- * dispatches to ARM NEON vector intrinsics (including an 8-pixel `vld3q_u8` + `vpaddlq_u8`
- * 2x2 box-downsample fast path when geometry is an exact 2:1 reduction).
+ * dispatches to ARM NEON vector intrinsics:
+ *  - 16-pixel `vld3q_u8` unscaled planar fast path for 1:1 identity and `scale == 1.0` letterbox
+ *  - 8-pixel `vld3q_u8` + `vpaddlq_u8` 2x2 box-downsample fast path for exact 2:1 reductions
+ *  - Delta-form NEON bilinear interpolation (`a + wx1 * (b - a)`) for arbitrary aspect ratios
  */
 class CpuPreprocessPlan {
 public:
@@ -80,7 +82,6 @@ public:
         const auto rw = static_cast<std::size_t>(meta_.resized_w);
         x_off0_.resize(rw);
         x_off1_.resize(rw);
-        x_wx0_.resize(rw);
         x_wx1_.resize(rw);
         for (int inner_x = 0; inner_x < meta_.resized_w; ++inner_x) {
             const float src_xf = std::clamp(
@@ -89,11 +90,9 @@ public:
             const int x0 = static_cast<int>(std::floor(src_xf));
             const int x1 = std::min(x0 + 1, src_w - 1);
             const float wx1 = src_xf - static_cast<float>(x0);
-            const float wx0 = 1.0f - wx1;
             const auto idx = static_cast<std::size_t>(inner_x);
             x_off0_[idx] = static_cast<uint32_t>(x0) * 3u;
             x_off1_[idx] = static_cast<uint32_t>(x1) * 3u;
-            x_wx0_[idx]  = wx0;
             x_wx1_[idx]  = wx1;
         }
 
@@ -115,7 +114,9 @@ public:
         }
 
         is_identity_copy_ = detect_identity_copy();
-        is_exact_2x_box_ = !is_identity_copy_ && detect_exact_2x_box(row_stride, kInv255);
+        is_unscaled_letterbox_ = !is_identity_copy_ && detect_unscaled_letterbox();
+        is_exact_2x_box_ = !is_identity_copy_ && !is_unscaled_letterbox_ &&
+                           detect_exact_2x_box(row_stride, kInv255);
         configured_ = true;
     }
 
@@ -123,6 +124,9 @@ public:
     [[nodiscard]] bool is_configured() const noexcept { return configured_; }
     [[nodiscard]] bool is_exact_2x_box() const noexcept { return is_exact_2x_box_; }
     [[nodiscard]] bool is_identity_copy() const noexcept { return is_identity_copy_; }
+    [[nodiscard]] bool is_unscaled_copy() const noexcept {
+        return is_identity_copy_ || is_unscaled_letterbox_;
+    }
 
     void execute(const uint8_t* src_rgb_hwc, float* dst_nchw) const noexcept {
         if (!configured_) {
@@ -158,7 +162,6 @@ public:
         const std::size_t x_lut_off = static_cast<std::size_t>(dx_begin_ - meta_.pad_x);
         const uint32_t* off0_ptr = x_off0_.data() + x_lut_off;
         const uint32_t* off1_ptr = x_off1_.data() + x_lut_off;
-        const float* wx0_ptr = x_wx0_.data() + x_lut_off;
         const float* wx1_ptr = x_wx1_.data() + x_lut_off;
 
         for (int dy = dy_begin_; dy < dy_end_; ++dy) {
@@ -184,13 +187,13 @@ public:
             float* dst_g = ch_g + row_off + dx_begin_;
             float* dst_b = ch_b + row_off + dx_begin_;
 
-            if (is_identity_copy_) {
+            if (is_identity_copy_ || is_unscaled_letterbox_) {
                 execute_row_identity(row0, active_w, dst_r, dst_g, dst_b);
             } else if (is_exact_2x_box_) {
                 execute_row_2x_box(row0, row1, active_w, dst_r, dst_g, dst_b);
             } else {
                 execute_row_bilinear(
-                    row0, row1, wy0, wy1, off0_ptr, off1_ptr, wx0_ptr, wx1_ptr,
+                    row0, row1, wy0, wy1, off0_ptr, off1_ptr, wx1_ptr,
                     active_w, dst_r, dst_g, dst_b);
             }
         }
@@ -209,6 +212,15 @@ private:
                dy_begin_ == 0 && dy_end_ == meta_.dst_h &&
                meta_.src_w == meta_.dst_w && meta_.src_h == meta_.dst_h &&
                meta_.pad_x == 0 && meta_.pad_y == 0 &&
+               std::abs(meta_.scale - 1.0f) < 1e-6f;
+    }
+
+    [[nodiscard]] bool detect_unscaled_letterbox() const noexcept {
+        const int active_w = dx_end_ - dx_begin_;
+        const int active_h = dy_end_ - dy_begin_;
+        return active_w > 0 && active_h > 0 &&
+               dx_begin_ == meta_.pad_x && dy_begin_ == meta_.pad_y &&
+               active_w == meta_.src_w && active_h == meta_.src_h &&
                std::abs(meta_.scale - 1.0f) < 1e-6f;
     }
 
@@ -258,7 +270,6 @@ private:
             const auto idx = static_cast<std::size_t>(i);
             if (x_off0_[idx] != static_cast<uint32_t>(i * 2) * 3u ||
                 x_off1_[idx] != static_cast<uint32_t>(i * 2 + 1) * 3u ||
-                std::abs(x_wx0_[idx] - 0.5f) > 1e-6f ||
                 std::abs(x_wx1_[idx] - 0.5f) > 1e-6f) {
                 return false;
             }
@@ -335,7 +346,6 @@ private:
         float wy1,
         const uint32_t* off0_ptr,
         const uint32_t* off1_ptr,
-        const float* wx0_ptr,
         const float* wx1_ptr,
         int active_w,
         float* dst_r,
@@ -367,30 +377,29 @@ private:
             const uint8_t* p11_2 = row1 + off1_ptr[i + 2];
             const uint8_t* p11_3 = row1 + off1_ptr[i + 3];
 
-            const uint32x4_t u00_r = {p00_0[0], p00_1[0], p00_2[0], p00_3[0]};
-            const uint32x4_t u01_r = {p01_0[0], p01_1[0], p01_2[0], p01_3[0]};
-            const uint32x4_t u10_r = {p10_0[0], p10_1[0], p10_2[0], p10_3[0]};
-            const uint32x4_t u11_r = {p11_0[0], p11_1[0], p11_2[0], p11_3[0]};
+            const int32x4_t s00_r = {p00_0[0], p00_1[0], p00_2[0], p00_3[0]};
+            const int32x4_t s01_r = {p01_0[0], p01_1[0], p01_2[0], p01_3[0]};
+            const int32x4_t s10_r = {p10_0[0], p10_1[0], p10_2[0], p10_3[0]};
+            const int32x4_t s11_r = {p11_0[0], p11_1[0], p11_2[0], p11_3[0]};
 
-            const uint32x4_t u00_g = {p00_0[1], p00_1[1], p00_2[1], p00_3[1]};
-            const uint32x4_t u01_g = {p01_0[1], p01_1[1], p01_2[1], p01_3[1]};
-            const uint32x4_t u10_g = {p10_0[1], p10_1[1], p10_2[1], p10_3[1]};
-            const uint32x4_t u11_g = {p11_0[1], p11_1[1], p11_2[1], p11_3[1]};
+            const int32x4_t s00_g = {p00_0[1], p00_1[1], p00_2[1], p00_3[1]};
+            const int32x4_t s01_g = {p01_0[1], p01_1[1], p01_2[1], p01_3[1]};
+            const int32x4_t s10_g = {p10_0[1], p10_1[1], p10_2[1], p10_3[1]};
+            const int32x4_t s11_g = {p11_0[1], p11_1[1], p11_2[1], p11_3[1]};
 
-            const uint32x4_t u00_b = {p00_0[2], p00_1[2], p00_2[2], p00_3[2]};
-            const uint32x4_t u01_b = {p01_0[2], p01_1[2], p01_2[2], p01_3[2]};
-            const uint32x4_t u10_b = {p10_0[2], p10_1[2], p10_2[2], p10_3[2]};
-            const uint32x4_t u11_b = {p11_0[2], p11_1[2], p11_2[2], p11_3[2]};
+            const int32x4_t s00_b = {p00_0[2], p00_1[2], p00_2[2], p00_3[2]};
+            const int32x4_t s01_b = {p01_0[2], p01_1[2], p01_2[2], p01_3[2]};
+            const int32x4_t s10_b = {p10_0[2], p10_1[2], p10_2[2], p10_3[2]};
+            const int32x4_t s11_b = {p11_0[2], p11_1[2], p11_2[2], p11_3[2]};
 
-            const float32x4_t wx0 = vld1q_f32(wx0_ptr + i);
             const float32x4_t wx1 = vld1q_f32(wx1_ptr + i);
 
-            const float32x4_t h0_r = vfmaq_f32(vmulq_f32(wx0, vcvtq_f32_u32(u00_r)), wx1, vcvtq_f32_u32(u01_r));
-            const float32x4_t h1_r = vfmaq_f32(vmulq_f32(wx0, vcvtq_f32_u32(u10_r)), wx1, vcvtq_f32_u32(u11_r));
-            const float32x4_t h0_g = vfmaq_f32(vmulq_f32(wx0, vcvtq_f32_u32(u00_g)), wx1, vcvtq_f32_u32(u01_g));
-            const float32x4_t h1_g = vfmaq_f32(vmulq_f32(wx0, vcvtq_f32_u32(u10_g)), wx1, vcvtq_f32_u32(u11_g));
-            const float32x4_t h0_b = vfmaq_f32(vmulq_f32(wx0, vcvtq_f32_u32(u00_b)), wx1, vcvtq_f32_u32(u01_b));
-            const float32x4_t h1_b = vfmaq_f32(vmulq_f32(wx0, vcvtq_f32_u32(u10_b)), wx1, vcvtq_f32_u32(u11_b));
+            const float32x4_t h0_r = vfmaq_f32(vcvtq_f32_s32(s00_r), wx1, vcvtq_f32_s32(vsubq_s32(s01_r, s00_r)));
+            const float32x4_t h1_r = vfmaq_f32(vcvtq_f32_s32(s10_r), wx1, vcvtq_f32_s32(vsubq_s32(s11_r, s10_r)));
+            const float32x4_t h0_g = vfmaq_f32(vcvtq_f32_s32(s00_g), wx1, vcvtq_f32_s32(vsubq_s32(s01_g, s00_g)));
+            const float32x4_t h1_g = vfmaq_f32(vcvtq_f32_s32(s10_g), wx1, vcvtq_f32_s32(vsubq_s32(s11_g, s10_g)));
+            const float32x4_t h0_b = vfmaq_f32(vcvtq_f32_s32(s00_b), wx1, vcvtq_f32_s32(vsubq_s32(s01_b, s00_b)));
+            const float32x4_t h1_b = vfmaq_f32(vcvtq_f32_s32(s10_b), wx1, vcvtq_f32_s32(vsubq_s32(s11_b, s10_b)));
 
             vst1q_f32(dst_r + i, vfmaq_f32(vmulq_f32(v_wy0, h0_r), v_wy1, h1_r));
             vst1q_f32(dst_g + i, vfmaq_f32(vmulq_f32(v_wy0, h0_g), v_wy1, h1_g));
@@ -400,19 +409,18 @@ private:
         for (; i < active_w; ++i) {
             const uint32_t off0 = off0_ptr[i];
             const uint32_t off1 = off1_ptr[i];
-            const float wx0 = wx0_ptr[i];
             const float wx1 = wx1_ptr[i];
             const uint8_t* p00 = row0 + off0;
             const uint8_t* p01 = row0 + off1;
             const uint8_t* p10 = row1 + off0;
             const uint8_t* p11 = row1 + off1;
 
-            const float h0_r = wx0 * static_cast<float>(p00[0]) + wx1 * static_cast<float>(p01[0]);
-            const float h1_r = wx0 * static_cast<float>(p10[0]) + wx1 * static_cast<float>(p11[0]);
-            const float h0_g = wx0 * static_cast<float>(p00[1]) + wx1 * static_cast<float>(p01[1]);
-            const float h1_g = wx0 * static_cast<float>(p10[1]) + wx1 * static_cast<float>(p11[1]);
-            const float h0_b = wx0 * static_cast<float>(p00[2]) + wx1 * static_cast<float>(p01[2]);
-            const float h1_b = wx0 * static_cast<float>(p10[2]) + wx1 * static_cast<float>(p11[2]);
+            const float h0_r = static_cast<float>(p00[0]) + wx1 * static_cast<float>(static_cast<int>(p01[0]) - static_cast<int>(p00[0]));
+            const float h1_r = static_cast<float>(p10[0]) + wx1 * static_cast<float>(static_cast<int>(p11[0]) - static_cast<int>(p10[0]));
+            const float h0_g = static_cast<float>(p00[1]) + wx1 * static_cast<float>(static_cast<int>(p01[1]) - static_cast<int>(p00[1]));
+            const float h1_g = static_cast<float>(p10[1]) + wx1 * static_cast<float>(static_cast<int>(p11[1]) - static_cast<int>(p10[1]));
+            const float h0_b = static_cast<float>(p00[2]) + wx1 * static_cast<float>(static_cast<int>(p01[2]) - static_cast<int>(p00[2]));
+            const float h1_b = static_cast<float>(p10[2]) + wx1 * static_cast<float>(static_cast<int>(p11[2]) - static_cast<int>(p10[2]));
 
             dst_r[i] = wy0 * h0_r + wy1 * h1_r;
             dst_g[i] = wy0 * h0_g + wy1 * h1_g;
@@ -427,10 +435,10 @@ private:
     int dy_end_{0};
     bool configured_{false};
     bool is_identity_copy_{false};
+    bool is_unscaled_letterbox_{false};
     bool is_exact_2x_box_{false};
     std::vector<uint32_t> x_off0_{};
     std::vector<uint32_t> x_off1_{};
-    std::vector<float> x_wx0_{};
     std::vector<float> x_wx1_{};
     std::vector<VerticalSample> y_lut_{};
 };
@@ -579,7 +587,7 @@ inline void cpu_preprocess_letterbox_nchw(
         }
     }
 
-    if (best_idx < 0) {
+    if (best_idx < 0 || !std::isfinite(best_logit)) {
         return det;
     }
 
@@ -588,15 +596,24 @@ inline void cpu_preprocess_letterbox_nchw(
         return det;
     }
 
+    const float raw_dx = ch_dx[best_idx];
+    const float raw_dy = ch_dy[best_idx];
+    const float raw_w  = ch_w[best_idx];
+    const float raw_h  = ch_h[best_idx];
+    if (!std::isfinite(raw_dx) || !std::isfinite(raw_dy) ||
+        !std::isfinite(raw_w) || !std::isfinite(raw_h)) {
+        return det;
+    }
+
     const int gy = best_idx / grid_w;
     const int gx = best_idx % grid_w;
     const float stride_x = static_cast<float>(meta.dst_w) / static_cast<float>(grid_w);
     const float stride_y = static_cast<float>(meta.dst_h) / static_cast<float>(grid_h);
 
-    const float sigmoid_dx = 1.0f / (1.0f + std::exp(-ch_dx[best_idx]));
-    const float sigmoid_dy = 1.0f / (1.0f + std::exp(-ch_dy[best_idx]));
-    const float sigmoid_w  = 1.0f / (1.0f + std::exp(-ch_w[best_idx]));
-    const float sigmoid_h  = 1.0f / (1.0f + std::exp(-ch_h[best_idx]));
+    const float sigmoid_dx = 1.0f / (1.0f + std::exp(-raw_dx));
+    const float sigmoid_dy = 1.0f / (1.0f + std::exp(-raw_dy));
+    const float sigmoid_w  = 1.0f / (1.0f + std::exp(-raw_w));
+    const float sigmoid_h  = 1.0f / (1.0f + std::exp(-raw_h));
 
     const float model_cx = (static_cast<float>(gx) + sigmoid_dx) * stride_x;
     const float model_cy = (static_cast<float>(gy) + sigmoid_dy) * stride_y;

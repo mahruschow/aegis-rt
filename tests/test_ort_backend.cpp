@@ -39,6 +39,7 @@ void verify_backend(aegis::backends::OrtBackend& backend, const std::string& lab
     assert(backend.stats().inference_percentiles().sample_count == 0);
     assert(backend.is_exact_2x_preprocess());
     assert(!backend.is_identity_preprocess());
+    assert(!backend.is_unscaled_preprocess());
     assert(backend.io_binding_active());
 
     backends::BackendTimingsUs t0{};
@@ -58,11 +59,13 @@ void verify_backend(aegis::backends::OrtBackend& backend, const std::string& lab
         assert(std::abs(det_i.cy_px - det0.cy_px) < 1e-4f);
     }
 
-    // Exercise dynamic resolution change (320x320 identity fast-path, then 320x240, then 640x480)
+    // Exercise dynamic resolution change:
+    // 320x320 (exact identity) -> 320x240 (unscaled letterbox) -> 400x300 (general bilinear) -> 640x480 (2x box)
     std::vector<uint8_t> frame_id(320 * 320 * 3, 140);
     backends::BackendTimingsUs t_id{};
     (void)backend.infer(frame_id.data(), 320, 320, t_id);
     assert(backend.is_identity_preprocess());
+    assert(backend.is_unscaled_preprocess());
     assert(!backend.is_exact_2x_preprocess());
 
     std::vector<uint8_t> frame_320(320 * 240 * 3, 180);
@@ -70,35 +73,53 @@ void verify_backend(aegis::backends::OrtBackend& backend, const std::string& lab
     (void)backend.infer(frame_320.data(), 320, 240, t_small);
     assert(!backend.is_exact_2x_preprocess());
     assert(!backend.is_identity_preprocess());
+    assert(backend.is_unscaled_preprocess());
+
+    std::vector<uint8_t> frame_400(400 * 300 * 3, 160);
+    backends::BackendTimingsUs t_bil{};
+    (void)backend.infer(frame_400.data(), 400, 300, t_bil);
+    assert(!backend.is_exact_2x_preprocess());
+    assert(!backend.is_identity_preprocess());
+    assert(!backend.is_unscaled_preprocess());
 
     backends::BackendTimingsUs t_restored{};
     const auto det_restored = backend.infer(frame_640.data(), core::kCameraWidth, core::kCameraHeight, t_restored);
     assert(backend.is_exact_2x_preprocess());
     assert(!backend.is_identity_preprocess());
+    assert(!backend.is_unscaled_preprocess());
     assert(det_restored.valid == det0.valid);
     assert(std::abs(det_restored.confidence - det0.confidence) < 1e-5f);
 
     const auto& st = backend.stats();
-    assert(st.inference_count == static_cast<std::uint64_t>(1 + kBenchRuns + 3));
+    assert(st.inference_count == static_cast<std::uint64_t>(1 + kBenchRuns + 4));
     assert(st.min_inference_us > 0.0);
     assert(st.min_inference_us <= st.mean_inference_us());
     assert(st.mean_inference_us() <= st.max_inference_us);
     assert(st.mean_preprocess_us() > 0.0);
     assert(st.mean_decode_us() >= 0.0);
+    assert(st.mean_total_us() >= st.mean_inference_us());
 
     const auto inf_pct = st.inference_percentiles();
     const auto pre_pct = st.preprocess_percentiles();
+    const auto dec_pct = st.decode_percentiles();
+    const auto tot_pct = st.total_percentiles();
     assert(inf_pct.sample_count == st.inference_count);
     assert(inf_pct.min_us <= inf_pct.p50_us && inf_pct.p50_us <= inf_pct.p95_us);
     assert(inf_pct.p95_us <= inf_pct.p99_us && inf_pct.p99_us <= inf_pct.max_us);
     assert(pre_pct.sample_count == st.inference_count);
     assert(pre_pct.min_us <= pre_pct.p50_us && pre_pct.p50_us <= pre_pct.max_us);
+    assert(dec_pct.sample_count == st.inference_count);
+    assert(dec_pct.min_us <= dec_pct.p50_us && dec_pct.p50_us <= dec_pct.max_us);
+    assert(tot_pct.sample_count == st.inference_count);
+    assert(tot_pct.min_us <= tot_pct.p50_us && tot_pct.p50_us <= tot_pct.p99_us);
+    assert(tot_pct.p99_us <= tot_pct.max_us);
+    assert(tot_pct.mean_us >= inf_pct.mean_us);
 
     std::cout << "[PASS] test_ort_backend (" << label << "): pre_p50="
               << pre_pct.p50_us << " us, inf_p50="
-              << inf_pct.p50_us << " us, inf_p99="
-              << inf_pct.p99_us << " us, decode_avg="
-              << st.mean_decode_us() << " us.\n";
+              << inf_pct.p50_us << " us, dec_p50="
+              << dec_pct.p50_us << " us, tot_p99="
+              << tot_pct.p99_us << " us.\n";
 }
 
 void verify_stats_ring_wraparound() {
@@ -127,6 +148,8 @@ void verify_stats_ring_wraparound() {
     assert(st.inference_count == 2 * kWin);
     const auto steady_inf = st.inference_percentiles();
     const auto steady_pre = st.preprocess_percentiles();
+    const auto steady_dec = st.decode_percentiles();
+    const auto steady_tot = st.total_percentiles();
     assert(steady_inf.sample_count == kWin);
     assert(std::abs(steady_inf.min_us - 10.0) < 1e-9);
     assert(std::abs(steady_inf.max_us - 521.0) < 1e-9);
@@ -134,6 +157,11 @@ void verify_stats_ring_wraparound() {
     assert(std::abs(steady_inf.p50_us - 265.5) < 1e-9);
     assert(std::abs(steady_pre.min_us - 1.0) < 1e-9);
     assert(std::abs(steady_pre.max_us - 512.0) < 1e-9);
+    assert(std::abs(steady_dec.min_us - 2.0) < 1e-9);
+    assert(std::abs(steady_dec.max_us - 2.0) < 1e-9);
+    assert(std::abs(steady_tot.min_us - 13.0) < 1e-9);
+    assert(std::abs(steady_tot.max_us - 1035.0) < 1e-9);
+    assert(std::abs(steady_tot.p50_us - 524.0) < 1e-9);
     assert(steady_inf.min_us <= steady_inf.p50_us && steady_inf.p50_us <= steady_inf.p95_us);
     assert(steady_inf.p95_us <= steady_inf.p99_us && steady_inf.p99_us <= steady_inf.max_us);
 
@@ -175,7 +203,10 @@ int main() {
     assert(!ane_report.profile_json_path.empty());
     assert(ane_report.session_runs == 3);
     assert(ane_report.total_session_us > 0.0);
+    assert(ane_report.ep_offload_us > 0.0);
+    assert(ane_report.session_overhead_us >= 0.0);
     assert(ane_report.ep_offload_pct > 99.0 && ane_report.ep_offload_pct <= 100.0);
+    assert(!ane_report.providers.empty());
     std::filesystem::remove(ane_report.profile_json_path);
     std::cout << ane_report.format_summary(4);
 #endif
@@ -220,7 +251,12 @@ int main() {
     assert(prof_report.session_runs == 3);
     assert(prof_report.total_session_us > 0.0);
     assert(prof_report.total_node_us > 0.0);
+    assert(prof_report.ep_offload_us == 0.0);
+    assert(std::abs(prof_report.cpu_fallback_us - prof_report.total_node_us) < 1e-6);
+    assert(prof_report.session_overhead_us >= 0.0);
     assert(prof_report.ep_offload_pct == 0.0);
+    assert(prof_report.providers.size() == 1);
+    assert(prof_report.providers[0].provider == "CPUExecutionProvider");
     assert(!prof_report.operators.empty());
     for (std::size_t i = 1; i < prof_report.operators.size(); ++i) {
         assert(prof_report.operators[i - 1].total_us >= prof_report.operators[i].total_us);

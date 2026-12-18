@@ -372,11 +372,18 @@ int main(int argc, char** argv) {
             const auto& st = ort_backend->stats();
             const auto pre_p = st.preprocess_percentiles();
             const auto inf_p = st.inference_percentiles();
+            const auto dec_p = st.decode_percentiles();
+            const auto tot_p = st.total_percentiles();
+            const char* pre_path = "LUT-Bilinear";
+            if (ort_backend->is_identity_preprocess()) {
+                pre_path = "NEON-Identity";
+            } else if (ort_backend->is_unscaled_preprocess()) {
+                pre_path = "NEON-Unscaled";
+            } else if (ort_backend->is_exact_2x_preprocess()) {
+                pre_path = "NEON-2x2-Box";
+            }
             std::cout << "[ORT] IoBinding=" << (ort_backend->io_binding_active() ? "ON" : "OFF")
-                      << " | PreprocessPath="
-                      << (ort_backend->is_identity_preprocess()
-                              ? "NEON-Identity"
-                              : (ort_backend->is_exact_2x_preprocess() ? "NEON-2x2-Box" : "LUT-Bilinear"))
+                      << " | PreprocessPath=" << pre_path
                       << " | Window=" << inf_p.sample_count << "\n"
                       << std::fixed << std::setprecision(3)
                       << "[ORT] Preprocess (ms): p50=" << (pre_p.p50_us * 1e-3)
@@ -384,7 +391,13 @@ int main(int argc, char** argv) {
                       << "  p99=" << (pre_p.p99_us * 1e-3) << "\n"
                       << "[ORT] Inference  (ms): p50=" << (inf_p.p50_us * 1e-3)
                       << "  p95=" << (inf_p.p95_us * 1e-3)
-                      << "  p99=" << (inf_p.p99_us * 1e-3) << "\n";
+                      << "  p99=" << (inf_p.p99_us * 1e-3) << "\n"
+                      << "[ORT] Decode     (ms): p50=" << (dec_p.p50_us * 1e-3)
+                      << "  p95=" << (dec_p.p95_us * 1e-3)
+                      << "  p99=" << (dec_p.p99_us * 1e-3) << "\n"
+                      << "[ORT] Total      (ms): p50=" << (tot_p.p50_us * 1e-3)
+                      << "  p95=" << (tot_p.p95_us * 1e-3)
+                      << "  p99=" << (tot_p.p99_us * 1e-3) << "\n";
             if (opts.enable_ort_profile) {
                 const auto report = ort_backend->end_profiling_report();
                 std::cout << report.format_summary() << "\n";

@@ -104,6 +104,16 @@ int main() {
         const float stride19 = 320.0f / 19.0f;
         const float exp_cx = ((7.0f + 0.5f) * stride19 - static_cast<float>(meta.pad_x)) / meta.scale;
         assert(std::abs(det_tie.cx_px - exp_cx) < 1e-4f);
+
+        // Non-finite box regression channels on winning cell must fail safely
+        grid19[1 * kCells19 + 7] = std::numeric_limits<float>::quiet_NaN();
+        const auto det_nan_box = backends::decode_anchor_free_grid(grid19.data(), kGrid19, kGrid19, meta);
+        assert(!det_nan_box.valid);
+
+        grid19[1 * kCells19 + 7] = 0.0f;
+        grid19[3 * kCells19 + 7] = std::numeric_limits<float>::infinity();
+        const auto det_inf_w = backends::decode_anchor_free_grid(grid19.data(), kGrid19, kGrid19, meta);
+        assert(!det_inf_w.valid);
     }
 
     // 5. Verify Quat 90-deg yaw rotation (+X body -> +Y world)
@@ -116,15 +126,17 @@ int main() {
     // 5. Verify CpuPreprocessPlan matches golden cpu_preprocess_letterbox_nchw (<1e-5) across aspect ratios
     std::mt19937 rng(1337);
     std::uniform_int_distribution<int> pix_dist(0, 255);
-    struct Case { int sw, sh, dw, dh; bool expect_2x_box; bool expect_identity; };
+    struct Case { int sw, sh, dw, dh; bool expect_2x_box; bool expect_identity; bool expect_unscaled; };
     const Case cases[] = {
-        {640, 480, 320, 320, true, false},    // Landscape 4:3 -> exact 2:1 box downsample
-        {480, 640, 320, 320, true, false},    // Portrait 3:4 -> exact 2:1 box downsample with pillarbox
-        {480, 640, 300, 300, false, false},   // Portrait 3:4 -> non-2x general bilinear with pillarbox
-        {1280, 720, 416, 416, false, false},  // Non-integer 16:9 downsample (general bilinear)
-        {320, 320, 320, 320, false, true},    // 1:1 identity geometry -> NEON planar copy fast path
-        {642, 480, 321, 321, true, false},    // Odd width -> exercises 2x box NEON + scalar tail
-        {333, 251, 223, 223, false, false},   // Prime dimensions -> exercises general NEON + scalar tail
+        {640, 480, 320, 320, true, false, false},    // Landscape 4:3 -> exact 2:1 box downsample
+        {480, 640, 320, 320, true, false, false},    // Portrait 3:4 -> exact 2:1 box downsample with pillarbox
+        {480, 640, 300, 300, false, false, false},   // Portrait 3:4 -> non-2x general bilinear with pillarbox
+        {1280, 720, 416, 416, false, false, false},  // Non-integer 16:9 downsample (general bilinear)
+        {320, 320, 320, 320, false, true, true},     // 1:1 identity geometry -> NEON planar copy fast path
+        {320, 240, 320, 320, false, false, true},    // Unscaled 1:1 landscape letterbox -> NEON planar copy fast path
+        {240, 320, 320, 320, false, false, true},    // Unscaled 1:1 portrait pillarbox -> NEON planar copy fast path
+        {642, 480, 321, 321, true, false, false},    // Odd width -> exercises 2x box NEON + scalar tail
+        {333, 251, 223, 223, false, false, false},   // Prime dimensions -> exercises general NEON + scalar tail
     };
 
     float worst_diff = 0.0f;
@@ -142,6 +154,7 @@ int main() {
         backends::CpuPreprocessPlan plan(c.sw, c.sh, c.dw, c.dh);
         assert(plan.is_exact_2x_box() == c.expect_2x_box);
         assert(plan.is_identity_copy() == c.expect_identity);
+        assert(plan.is_unscaled_copy() == c.expect_unscaled);
         plan.execute(img.data(), plan_buf.data());
 
         for (std::size_t i = 0; i < out_floats; ++i) {
@@ -184,11 +197,33 @@ int main() {
         const uint64_t t_id1 = core::now_ns();
         const double id_us = static_cast<double>(t_id1 - t_id0) / (1000.0 * kIters);
 
+        // Microbenchmark unscaled 320x240 -> 320x320 letterbox NEON fast-path
+        std::vector<uint8_t> uns_rgb(320 * 240 * 3, 190);
+        backends::CpuPreprocessPlan uns_plan(320, 240, 320, 320);
+        const uint64_t t_uns0 = core::now_ns();
+        for (int i = 0; i < kIters; ++i) {
+            uns_plan.execute(uns_rgb.data(), bench_out.data());
+        }
+        const uint64_t t_uns1 = core::now_ns();
+        const double uns_us = static_cast<double>(t_uns1 - t_uns0) / (1000.0 * kIters);
+
+        // Microbenchmark general bilinear 1280x720 -> 416x416 (delta-form NEON LUT)
+        std::vector<uint8_t> hd_rgb(1280 * 720 * 3, 145);
+        std::vector<float> hd_out(3 * 416 * 416, 0.0f);
+        backends::CpuPreprocessPlan hd_plan(1280, 720, 416, 416);
+        const uint64_t t_hd0 = core::now_ns();
+        for (int i = 0; i < kIters; ++i) {
+            hd_plan.execute(hd_rgb.data(), hd_out.data());
+        }
+        const uint64_t t_hd1 = core::now_ns();
+        const double hd_us = static_cast<double>(t_hd1 - t_hd0) / (1000.0 * kIters);
+
         std::cout << "[PASS] test_letterbox_decode: NCHW pad/norm verified, bbox err="
                   << std::hypot(det.cx_px - kTrueCx, det.cy_px - kTrueCy)
                   << " px, LUT max_diff=" << worst_diff
-                  << ", ref=" << ref_us << " us vs LUT=" << lut_us
-                  << " us, identity_1x=" << id_us << " us.\n";
+                  << ", ref=" << ref_us << " us vs 2x=" << lut_us
+                  << " us, id_1x=" << id_us << " us, unscaled_lb=" << uns_us
+                  << " us, bil_720p=" << hd_us << " us.\n";
     }
     return 0;
 }

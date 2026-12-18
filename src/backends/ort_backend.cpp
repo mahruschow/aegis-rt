@@ -280,6 +280,8 @@ void OrtBackend::Stats::record_sample(double pre_us, double inf_us, double dec_u
 
     preprocess_window_us[window_cursor] = pre_us;
     inference_window_us[window_cursor] = inf_us;
+    decode_window_us[window_cursor] = dec_us;
+    total_window_us[window_cursor] = pre_us + inf_us + dec_us;
     window_cursor = (window_cursor + 1) % kLatencyWindowSize;
     if (window_count < kLatencyWindowSize) {
         ++window_count;
@@ -294,13 +296,29 @@ OrtBackend::LatencyPercentiles OrtBackend::Stats::preprocess_percentiles() const
     return compute_window_percentiles(preprocess_window_us, window_count);
 }
 
+OrtBackend::LatencyPercentiles OrtBackend::Stats::decode_percentiles() const noexcept {
+    return compute_window_percentiles(decode_window_us, window_count);
+}
+
+OrtBackend::LatencyPercentiles OrtBackend::Stats::total_percentiles() const noexcept {
+    return compute_window_percentiles(total_window_us, window_count);
+}
+
 std::string OrtBackend::ProfileReport::format_summary(std::size_t top_n) const {
     std::ostringstream oss;
     oss << std::fixed << std::setprecision(2);
     oss << "[ORT Profile] runs=" << session_runs
         << ", session_total=" << total_session_us << " us"
         << ", node_total=" << total_node_us << " us"
+        << ", overhead=" << session_overhead_us << " us"
         << ", EP_offload=" << ep_offload_pct << "%\n";
+    for (const auto& pv : providers) {
+        const double share = (total_node_us > 0.0) ? (100.0 * pv.total_us / total_node_us) : 0.0;
+        oss << "  Provider [" << pv.provider << "]"
+            << " calls=" << pv.node_calls
+            << " total=" << pv.total_us << " us (" << share << "%)"
+            << " max=" << pv.max_us << " us\n";
+    }
     const std::size_t limit = std::min(top_n, operators.size());
     for (std::size_t i = 0; i < limit; ++i) {
         const auto& op = operators[i];
@@ -536,9 +554,21 @@ OrtBackend::ProfileReport OrtBackend::end_profiling_report() {
     const std::string_view sv(json_text);
 
     std::unordered_map<std::string, OperatorProfile> op_map;
-    double ep_offload_us = 0.0;
+    std::unordered_map<std::string, ProviderProfile> prov_map;
 
     std::size_t pos = 0;
+    skip_ws(sv, pos);
+    // Support both top-level array `[...]` and wrapper object `{"traceEvents": [...]}`
+    if (pos < sv.size() && sv[pos] == '{') {
+        const std::size_t key_pos = sv.find("\"traceEvents\"", pos);
+        if (key_pos != std::string_view::npos) {
+            const std::size_t arr_pos = sv.find('[', key_pos);
+            if (arr_pos != std::string_view::npos) {
+                pos = arr_pos;
+            }
+        }
+    }
+
     while (pos < sv.size()) {
         const std::size_t open = sv.find('{', pos);
         if (open == std::string_view::npos) {
@@ -571,16 +601,39 @@ OrtBackend::ProfileReport OrtBackend::end_profiling_report() {
             entry.total_us += ev.dur_us;
             entry.max_us = std::max(entry.max_us, ev.dur_us);
 
+            auto& p_entry = prov_map[prov];
+            if (p_entry.node_calls == 0) {
+                p_entry.provider = prov;
+            }
+            ++p_entry.node_calls;
+            p_entry.total_us += ev.dur_us;
+            p_entry.max_us = std::max(p_entry.max_us, ev.dur_us);
+
             report.total_node_us += ev.dur_us;
             if (!ev.provider.empty() && ev.provider.find("CPU") == std::string::npos) {
-                ep_offload_us += ev.dur_us;
+                report.ep_offload_us += ev.dur_us;
+            } else {
+                report.cpu_fallback_us += ev.dur_us;
             }
         }
     }
 
+    report.session_overhead_us = std::max(0.0, report.total_session_us - report.total_node_us);
     if (report.total_node_us > 0.0) {
-        report.ep_offload_pct = 100.0 * ep_offload_us / report.total_node_us;
+        report.ep_offload_pct = 100.0 * report.ep_offload_us / report.total_node_us;
     }
+
+    report.providers.reserve(prov_map.size());
+    for (auto& kv : prov_map) {
+        report.providers.push_back(std::move(kv.second));
+    }
+    std::sort(report.providers.begin(), report.providers.end(),
+              [](const ProviderProfile& a, const ProviderProfile& b) {
+                  if (a.total_us != b.total_us) {
+                      return a.total_us > b.total_us;
+                  }
+                  return a.provider < b.provider;
+              });
 
     report.operators.reserve(op_map.size());
     for (auto& kv : op_map) {
