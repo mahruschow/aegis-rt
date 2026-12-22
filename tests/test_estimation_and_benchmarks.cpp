@@ -99,7 +99,8 @@ struct ReferenceKalman6D {
         P = P_next;
     }
 
-    bool update(const core::Vec3& z, double confidence, double delay_s) noexcept {
+    bool update(const core::Vec3& z, double confidence, double delay_s,
+                const core::Vec3* cam_pos = nullptr) noexcept {
         delay_s = std::clamp(delay_s, 0.0, 0.10);
 
         // Explicit 3x6 measurement Jacobian H = [I_3, -delay_s * I_3]
@@ -125,7 +126,33 @@ struct ReferenceKalman6D {
         }
 
         const double conf = std::clamp(confidence, 0.2, 1.0);
-        const double r_var = cfg.measurement_noise_pos / (conf * conf);
+        const double r_base = std::max(1e-6, cfg.measurement_noise_pos) / (conf * conf);
+        std::array<std::array<double, 3>, 3> R{};
+        for (int i = 0; i < 3; ++i) {
+            R[i][i] = r_base;
+        }
+        if (cam_pos != nullptr) {
+            const core::Vec3 expected{
+                x[0] - x[3] * delay_s,
+                x[1] - x[4] * delay_s,
+                x[2] - x[5] * delay_s};
+            const core::Vec3 ray = expected - *cam_pos;
+            const double d = ray.norm();
+            if (d > 1e-3) {
+                const double d_eff = std::min(d, 50.0);
+                const double sp = cfg.angular_noise_rad * d_eff;
+                const double sr = cfg.range_noise_coeff * d_eff * d_eff;
+                const double vp = r_base + sp * sp;
+                const double vr = r_base + sr * sr;
+                const double delta = vr - vp;
+                const std::array<double, 3> u{ray.x / d, ray.y / d, ray.z / d};
+                for (int r = 0; r < 3; ++r) {
+                    for (int c = 0; c < 3; ++c) {
+                        R[r][c] = ((r == c) ? vp : 0.0) + delta * u[r] * u[c];
+                    }
+                }
+            }
+        }
 
         // P_HT = P * H^T (6x3)
         std::array<std::array<double, 3>, 6> P_HT{};
@@ -144,9 +171,7 @@ struct ReferenceKalman6D {
                 for (int k = 0; k < 6; ++k) {
                     S[r][c] += H[r][k] * P_HT[k][c];
                 }
-                if (r == c) {
-                    S[r][c] += r_var;
-                }
+                S[r][c] += R[r][c];
             }
         }
 
@@ -250,8 +275,10 @@ struct ReferenceKalman6D {
                 for (int k = 0; k < 6; ++k) {
                     val += tmp[r][k] * I_KH[c][k];
                 }
-                for (int k = 0; k < 3; ++k) {
-                    val += K[r][k] * r_var * K[c][k];
+                for (int i = 0; i < 3; ++i) {
+                    for (int j = 0; j < 3; ++j) {
+                        val += K[r][i] * R[i][j] * K[c][j];
+                    }
                 }
                 P_new[r][c] = val;
             }
@@ -343,6 +370,154 @@ void test_kalman_analytical_matrix_parity() {
     std::cout << "[PASS] kalman_analytical_matrix_parity: max_state_err=" << max_state_err
               << ", max_trace_err=" << max_trace_err
               << ", max_nis_err=" << max_nis_err << ".\n";
+
+    // Also verify full 3x3 anisotropic RGB-D covariance parity across oblique camera-to-target rays
+    {
+        control::KalmanTracker3D kf_aniso(cfg);
+        ReferenceKalman6D ref_aniso{};
+        ref_aniso.cfg = cfg;
+        const core::Vec3 p_start{6.5, -2.5, 1.4};
+        uint64_t ts_a = 20'000'000'000ULL;
+        kf_aniso.reset(p_start, ts_a);
+        ref_aniso.reset(p_start);
+
+        core::Vec3 tp = p_start;
+        const core::Vec3 tv{0.8, 1.1, -0.1};
+        for (int step = 0; step < 50; ++step) {
+            tp += tv * dt;
+            ts_a += static_cast<uint64_t>(std::llround(dt * 1e9));
+            const core::Vec3 cam_pos{0.3 * std::sin(0.1 * step), -0.4 * std::cos(0.1 * step), 1.55};
+            const double delay_s = delays_ms[static_cast<std::size_t>(step) % delays_ms.size()] * 1e-3;
+            const double conf = confs[static_cast<std::size_t>(step) % confs.size()];
+            const uint64_t cap_ns = ts_a - static_cast<uint64_t>(std::llround(delay_s * 1e9));
+            const core::Vec3 meas{
+                tp.x - tv.x * std::min(delay_s, 0.10) + noise(rng),
+                tp.y - tv.y * std::min(delay_s, 0.10) + noise(rng),
+                tp.z - tv.z * std::min(delay_s, 0.10) + noise(rng)};
+
+            kf_aniso.predict(dt);
+            ref_aniso.predict(dt);
+            AEGIS_REQUIRE(kf_aniso.update_with_sensor_model(meas, cam_pos, conf, cap_ns, ts_a) ==
+                          ref_aniso.update(meas, conf, delay_s, &cam_pos));
+
+            const auto est = kf_aniso.estimate();
+            AEGIS_REQUIRE(std::abs(est.pos_world.x - ref_aniso.x[0]) < 1e-11);
+            AEGIS_REQUIRE(std::abs(est.pos_world.y - ref_aniso.x[1]) < 1e-11);
+            AEGIS_REQUIRE(std::abs(est.pos_world.z - ref_aniso.x[2]) < 1e-11);
+            AEGIS_REQUIRE(std::abs(est.vel_world.x - ref_aniso.x[3]) < 1e-11);
+            AEGIS_REQUIRE(std::abs(kf_aniso.position_covariance_trace() - ref_aniso.pos_trace()) < 1e-11);
+            AEGIS_REQUIRE(std::abs(kf_aniso.last_nis() - ref_aniso.last_nis) < 1e-10);
+        }
+    }
+}
+
+void test_anisotropic_rgbd_sensor_noise_model() {
+    // 1. Directional anisotropy check: at 9m range along +X ray, radial X noise >> lateral Y noise,
+    //    so equal 0.25m innovation produces much stronger correction in lateral Y than radial X.
+    {
+        control::KalmanTracker3D::Config cfg{};
+        cfg.measurement_noise_pos = 0.005;
+        cfg.angular_noise_rad = 0.004;
+        cfg.range_noise_coeff = 0.012;
+        control::KalmanTracker3D kf(cfg);
+        kf.reset({9.0, 0.0, 1.5}, 1'000'000'000ULL);
+        kf.predict(1.0 / 60.0);
+        AEGIS_REQUIRE(kf.update_with_sensor_model(
+            {9.25, 0.25, 1.5}, {0.0, 0.0, 1.5}, 1.0, 1'016'666'667ULL, 1'016'666'667ULL));
+        const double dx = kf.estimate().pos_world.x - 9.0;
+        const double dy = kf.estimate().pos_world.y - 0.0;
+        AEGIS_REQUIRE(dy > dx * 4.0);
+    }
+
+    // 2. Monte Carlo tracking at long range (8-11 m) with physical RGB-D ray-aligned noise:
+    //    anisotropic sensor model must calibrate NIS near 3.0 and beat isotropic filter RMSE.
+    constexpr double dt = 1.0 / 60.0;
+    constexpr double kAngSigma = 0.004;
+    constexpr double kRangeCoeff = 0.012;
+    constexpr double kBaseSigma = 0.03;
+
+    control::KalmanTracker3D::Config cfg_aniso{};
+    cfg_aniso.process_noise_pos = 0.004;
+    cfg_aniso.process_noise_vel = 0.06;
+    cfg_aniso.measurement_noise_pos = kBaseSigma * kBaseSigma;
+    cfg_aniso.angular_noise_rad = kAngSigma;
+    cfg_aniso.range_noise_coeff = kRangeCoeff;
+    cfg_aniso.innovation_gate_m = 0.0;
+    cfg_aniso.mahalanobis_gate_chi2 = 25.0;
+    cfg_aniso.maneuver_nis_threshold = 0.0;
+
+    control::KalmanTracker3D::Config cfg_iso = cfg_aniso;
+    cfg_iso.mahalanobis_gate_chi2 = 0.0;  // Disable gate on isotropic baseline so depth noise isn't dropped
+    cfg_iso.innovation_gate_m = 0.0;
+
+    control::KalmanTracker3D kf_aniso(cfg_aniso);
+    control::KalmanTracker3D kf_iso(cfg_iso);  // Same base R without ray-range model
+
+    std::mt19937 rng(20261222);
+    std::normal_distribution<double> unit_normal(0.0, 1.0);
+
+    const core::Vec3 cam_pos{0.0, 0.0, 1.5};
+    core::Vec3 true_pos{8.0, -1.8, 1.5};
+    const core::Vec3 true_vel{0.0, 0.45, 0.02};
+    uint64_t ts_ns = 2'000'000'000ULL;
+
+    kf_aniso.reset(true_pos, ts_ns);
+    kf_iso.reset(true_pos, ts_ns);
+
+    constexpr int kWarmup = 180;
+    constexpr int kEval = 360;
+    double sq_err_aniso = 0.0;
+    double sq_err_iso = 0.0;
+    double nis_sum_aniso = 0.0;
+
+    for (int step = 0; step < kWarmup + kEval; ++step) {
+        true_pos += true_vel * dt;
+        ts_ns += static_cast<uint64_t>(std::llround(dt * 1e9));
+
+        const core::Vec3 ray = true_pos - cam_pos;
+        const double d = ray.norm();
+        const core::Vec3 u = ray / d;
+        core::Vec3 t1{-u.y, u.x, 0.0};
+        t1 = t1 / std::max(1e-6, t1.norm());
+        const core::Vec3 t2 = u.cross(t1);
+
+        const double sig_perp = std::sqrt(kBaseSigma * kBaseSigma + (kAngSigma * d) * (kAngSigma * d));
+        const double sig_para = std::sqrt(kBaseSigma * kBaseSigma + (kRangeCoeff * d * d) * (kRangeCoeff * d * d));
+        const core::Vec3 meas =
+            true_pos +
+            u * (sig_para * unit_normal(rng)) +
+            t1 * (sig_perp * unit_normal(rng)) +
+            t2 * (sig_perp * unit_normal(rng));
+
+        kf_aniso.predict(dt);
+        kf_iso.predict(dt);
+
+        AEGIS_REQUIRE(kf_aniso.update_with_sensor_model(meas, cam_pos, 1.0, ts_ns, ts_ns));
+        AEGIS_REQUIRE(kf_iso.update_with_latency_compensation(meas, 1.0, ts_ns, ts_ns));
+
+        if (step >= kWarmup) {
+            const double e_a = (kf_aniso.estimate().pos_world - true_pos).norm();
+            const double e_i = (kf_iso.estimate().pos_world - true_pos).norm();
+            sq_err_aniso += e_a * e_a;
+            sq_err_iso += e_i * e_i;
+            nis_sum_aniso += kf_aniso.last_nis();
+        }
+    }
+
+    const double rmse_aniso = std::sqrt(sq_err_aniso / static_cast<double>(kEval));
+    const double rmse_iso = std::sqrt(sq_err_iso / static_cast<double>(kEval));
+    const double mean_nis = nis_sum_aniso / static_cast<double>(kEval);
+
+    if (!(rmse_aniso < rmse_iso * 0.65) || !(mean_nis > 2.2 && mean_nis < 3.9)) {
+        std::cerr << "Aniso Monte Carlo: rmse_iso=" << rmse_iso
+                  << " rmse_aniso=" << rmse_aniso << " mean_nis=" << mean_nis << "\n";
+    }
+    AEGIS_REQUIRE(rmse_aniso < rmse_iso * 0.65);
+    AEGIS_REQUIRE(mean_nis > 2.2 && mean_nis < 3.9);
+
+    std::cout << "[PASS] anisotropic_rgbd_sensor_noise_model: rmse_iso=" << rmse_iso
+              << " m, rmse_aniso=" << rmse_aniso
+              << " m, mean_nis=" << mean_nis << ".\n";
 }
 
 void test_monte_carlo_nis_and_latency_compensation() {
@@ -598,6 +773,7 @@ void test_realtime_stage_latency_microbenchmarks() {
 
 int main() {
     test_kalman_analytical_matrix_parity();
+    test_anisotropic_rgbd_sensor_noise_model();
     test_monte_carlo_nis_and_latency_compensation();
     test_kalman_boundary_and_long_horizon_stability();
     test_realtime_stage_latency_microbenchmarks();

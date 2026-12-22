@@ -6,6 +6,60 @@
 namespace aegis::control {
 
 namespace {
+[[nodiscard]] bool is_finite_vec3(const core::Vec3& v) noexcept {
+    return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
+}
+
+// Compute 3x3 world-frame measurement covariance R:
+//   R = sigma_perp^2 * I_3 + (sigma_parallel^2 - sigma_perp^2) * (u * u^T)
+// where u is the unit camera-to-predicted-target ray when camera_pos_world is provided.
+// Evaluating R at the predicted target position (rather than noisy z) avoids range-dependent gain bias.
+std::array<double, 9> build_measurement_covariance(const core::Vec3& ref_pos_world,
+                                                   const core::Vec3* camera_pos_world,
+                                                   double confidence,
+                                                   const KalmanTracker3D::Config& cfg) noexcept {
+    const double conf_clamped = std::clamp(confidence, 0.2, 1.0);
+    const double r_base = std::max(1e-6, cfg.measurement_noise_pos) / (conf_clamped * conf_clamped);
+
+    std::array<double, 9> R{
+        r_base, 0.0, 0.0,
+        0.0, r_base, 0.0,
+        0.0, 0.0, r_base};
+
+    if (camera_pos_world == nullptr || !is_finite_vec3(*camera_pos_world)) {
+        return R;
+    }
+
+    const core::Vec3 ray = ref_pos_world - *camera_pos_world;
+    const double range = ray.norm();
+    if (range <= 1e-3) {
+        return R;
+    }
+
+    const double range_eff = std::min(range, 50.0);
+    const double sigma_perp = std::max(0.0, cfg.angular_noise_rad) * range_eff;
+    const double sigma_para = std::max(0.0, cfg.range_noise_coeff) * range_eff * range_eff;
+
+    const double var_perp = r_base + sigma_perp * sigma_perp;
+    const double var_para = r_base + sigma_para * sigma_para;
+    const double delta = var_para - var_perp;
+
+    const double ux = ray.x / range;
+    const double uy = ray.y / range;
+    const double uz = ray.z / range;
+
+    R[0] = var_perp + delta * ux * ux;
+    R[1] = delta * ux * uy;
+    R[2] = delta * ux * uz;
+    R[3] = R[1];
+    R[4] = var_perp + delta * uy * uy;
+    R[5] = delta * uy * uz;
+    R[6] = R[2];
+    R[7] = R[5];
+    R[8] = var_perp + delta * uz * uz;
+    return R;
+}
+
 // Invert symmetric positive-definite 3x3 matrix S
 bool invert_3x3(const std::array<double, 9>& m, std::array<double, 9>& inv_out) noexcept {
     const double a = m[0], b = m[1], c = m[2];
@@ -37,6 +91,19 @@ bool invert_3x3(const std::array<double, 9>& m, std::array<double, 9>& inv_out) 
 KalmanTracker3D::KalmanTracker3D(const Config& cfg) noexcept : cfg_(cfg) {}
 
 void KalmanTracker3D::reset(const core::Vec3& initial_pos, uint64_t timestamp_ns) noexcept {
+    if (!is_finite_vec3(initial_pos)) {
+        initialized_ = false;
+        x_.fill(0.0);
+        P_.fill(0.0);
+        last_confidence_ = 0.0;
+        last_nis_ = 0.0;
+        adaptive_q_scale_ = 1.0;
+        accepted_updates_ = 0;
+        rejected_outliers_ = 0;
+        consecutive_rejections_ = 0;
+        reacquisitions_ = 0;
+        return;
+    }
     x_ = {initial_pos.x, initial_pos.y, initial_pos.z, 0.0, 0.0, 0.0};
     P_.fill(0.0);
     for (int i = 0; i < 3; ++i) {
@@ -49,11 +116,13 @@ void KalmanTracker3D::reset(const core::Vec3& initial_pos, uint64_t timestamp_ns
     adaptive_q_scale_ = 1.0;
     accepted_updates_ = 0;
     rejected_outliers_ = 0;
+    consecutive_rejections_ = 0;
+    reacquisitions_ = 0;
     initialized_ = true;
 }
 
 void KalmanTracker3D::predict(double dt_s) noexcept {
-    if (!initialized_ || dt_s <= 0.0) {
+    if (!initialized_ || !std::isfinite(dt_s) || dt_s <= 0.0) {
         return;
     }
     dt_s = std::clamp(dt_s, 1e-5, 0.25);
@@ -91,6 +160,33 @@ bool KalmanTracker3D::update_with_latency_compensation(
     double confidence,
     uint64_t capture_timestamp_ns,
     uint64_t current_timestamp_ns) noexcept {
+    return update_impl(
+        measured_pos_world, nullptr, confidence, capture_timestamp_ns, current_timestamp_ns);
+}
+
+bool KalmanTracker3D::update_with_sensor_model(
+    const core::Vec3& measured_pos_world,
+    const core::Vec3& camera_pos_world,
+    double confidence,
+    uint64_t capture_timestamp_ns,
+    uint64_t current_timestamp_ns) noexcept {
+    return update_impl(
+        measured_pos_world, &camera_pos_world, confidence, capture_timestamp_ns, current_timestamp_ns);
+}
+
+bool KalmanTracker3D::update_impl(
+    const core::Vec3& measured_pos_world,
+    const core::Vec3* camera_pos_world,
+    double confidence,
+    uint64_t capture_timestamp_ns,
+    uint64_t current_timestamp_ns) noexcept {
+
+    if (!is_finite_vec3(measured_pos_world) || !std::isfinite(confidence)) {
+        if (initialized_) {
+            ++rejected_outliers_;
+        }
+        return false;
+    }
 
     const uint64_t effective_ts = std::max(capture_timestamp_ns, current_timestamp_ns);
     if (!initialized_) {
@@ -98,6 +194,29 @@ bool KalmanTracker3D::update_with_latency_compensation(
         last_confidence_ = confidence;
         return true;
     }
+
+    auto handle_rejection = [&]() noexcept -> bool {
+        ++rejected_outliers_;
+        ++consecutive_rejections_;
+        if (cfg_.reacquire_rejection_limit > 0 &&
+            consecutive_rejections_ >= cfg_.reacquire_rejection_limit &&
+            confidence >= cfg_.reacquire_min_confidence) {
+            x_ = {measured_pos_world.x, measured_pos_world.y, measured_pos_world.z, 0.0, 0.0, 0.0};
+            P_.fill(0.0);
+            for (int i = 0; i < 3; ++i) {
+                P_[i * 6 + i] = 0.25;
+                P_[(i + 3) * 6 + (i + 3)] = 2.0;
+            }
+            adaptive_q_scale_ = std::max(1.0, cfg_.adaptive_q_max_scale);
+            last_timestamp_ns_ = effective_ts;
+            last_confidence_ = confidence;
+            consecutive_rejections_ = 0;
+            ++reacquisitions_;
+            ++accepted_updates_;
+            return true;
+        }
+        return false;
+    };
 
     // Account for perception pipeline delay (current_ts - capture_ts) using the
     // latency-compensated linear measurement model z_k = p_now - delay_s * v_now,
@@ -114,13 +233,11 @@ bool KalmanTracker3D::update_with_latency_compensation(
 
     const core::Vec3 y = measured_pos_world - expected_at_capture;
     if (cfg_.innovation_gate_m > 0.0 && y.norm() > cfg_.innovation_gate_m) {
-        ++rejected_outliers_;
-        return false;
+        return handle_rejection();
     }
 
-    // Scale measurement noise inversely with detector confidence
-    const double conf_clamped = std::clamp(confidence, 0.2, 1.0);
-    const double r_var = cfg_.measurement_noise_pos / (conf_clamped * conf_clamped);
+    const std::array<double, 9> R = build_measurement_covariance(
+        expected_at_capture, camera_pos_world, confidence, cfg_);
 
     // P_HT = P * H^T (6x3): column c is P[:, c] - delay_s * P[:, c + 3]
     std::array<double, 18> P_HT{};
@@ -134,7 +251,7 @@ bool KalmanTracker3D::update_with_latency_compensation(
     std::array<double, 9> S{};
     for (int r = 0; r < 3; ++r) {
         for (int c = 0; c < 3; ++c) {
-            S[r * 3 + c] = P_HT[r * 3 + c] - delay_s * P_HT[(r + 3) * 3 + c] + ((r == c) ? r_var : 0.0);
+            S[r * 3 + c] = P_HT[r * 3 + c] - delay_s * P_HT[(r + 3) * 3 + c] + R[r * 3 + c];
         }
     }
 
@@ -157,8 +274,7 @@ bool KalmanTracker3D::update_with_latency_compensation(
 
     // Statistical Mahalanobis outlier gate (3-DOF chi-squared)
     if (cfg_.mahalanobis_gate_chi2 > 0.0 && nis > cfg_.mahalanobis_gate_chi2) {
-        ++rejected_outliers_;
-        return false;
+        return handle_rejection();
     }
 
     // NIS-driven adaptive process noise scaling for maneuvering targets
@@ -213,6 +329,15 @@ bool KalmanTracker3D::update_with_latency_compensation(
         }
     }
 
+    std::array<double, 18> KR{};  // K * R (6x3)
+    for (int r = 0; r < 6; ++r) {
+        for (int c = 0; c < 3; ++c) {
+            KR[r * 3 + c] = K[r * 3 + 0] * R[0 * 3 + c] +
+                            K[r * 3 + 1] * R[1 * 3 + c] +
+                            K[r * 3 + 2] * R[2 * 3 + c];
+        }
+    }
+
     Mat6 P_new{};
     for (int r = 0; r < 6; ++r) {
         for (int c = r; c < 6; ++c) {
@@ -220,9 +345,9 @@ bool KalmanTracker3D::update_with_latency_compensation(
             for (int k = 0; k < 6; ++k) {
                 sum += AP[r * 6 + k] * A[c * 6 + k];
             }
-            const double krk = r_var * (K[r * 3 + 0] * K[c * 3 + 0] +
-                                        K[r * 3 + 1] * K[c * 3 + 1] +
-                                        K[r * 3 + 2] * K[c * 3 + 2]);
+            const double krk = KR[r * 3 + 0] * K[c * 3 + 0] +
+                               KR[r * 3 + 1] * K[c * 3 + 1] +
+                               KR[r * 3 + 2] * K[c * 3 + 2];
             const double sym_val = sum + krk;
             P_new[r * 6 + c] = sym_val;
             P_new[c * 6 + r] = sym_val;
@@ -231,6 +356,7 @@ bool KalmanTracker3D::update_with_latency_compensation(
     P_ = P_new;
     last_timestamp_ns_ = effective_ts;
     last_confidence_ = confidence;
+    consecutive_rejections_ = 0;
     ++accepted_updates_;
     return true;
 }
@@ -242,6 +368,29 @@ core::TargetEstimate3D KalmanTracker3D::estimate() const noexcept {
     est.confidence = last_confidence_;
     est.valid = initialized_;
     est.timestamp_ns = last_timestamp_ns_;
+    return est;
+}
+
+core::TargetEstimate3D KalmanTracker3D::estimate_at(uint64_t query_timestamp_ns) const noexcept {
+    core::TargetEstimate3D est = estimate();
+    if (!initialized_ || query_timestamp_ns <= last_timestamp_ns_) {
+        return est;
+    }
+
+    const double age_s = static_cast<double>(query_timestamp_ns - last_timestamp_ns_) * 1e-9;
+    if (cfg_.stale_timeout_s > 0.0 && age_s > cfg_.stale_timeout_s) {
+        est.valid = false;
+        est.confidence = 0.0;
+        return est;
+    }
+
+    const double dt_extrap =
+        (cfg_.max_extrapolation_s > 0.0) ? std::min(age_s, cfg_.max_extrapolation_s) : 0.0;
+    est.pos_world += est.vel_world * dt_extrap;
+    if (cfg_.coast_confidence_tau_s > 0.0) {
+        est.confidence *= std::exp(-age_s / cfg_.coast_confidence_tau_s);
+    }
+    est.timestamp_ns = last_timestamp_ns_ + static_cast<uint64_t>(dt_extrap * 1e9);
     return est;
 }
 

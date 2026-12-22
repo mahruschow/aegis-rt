@@ -5,6 +5,7 @@
 #include <cassert>
 #include <cmath>
 #include <iostream>
+#include <limits>
 
 int main() {
     using namespace aegis;
@@ -97,6 +98,89 @@ int main() {
         kf_adapt.update_with_latency_compensation(p_m, 0.95, t_m, t_m);
     }
     assert(kf_adapt.adaptive_q_scale() < peak_q_scale);
+
+    // 1d. Non-finite measurement guards, consecutive-rejection re-acquisition, and estimate_at()
+    {
+        control::KalmanTracker3D kf_guard;
+        kf_guard.reset({std::numeric_limits<double>::quiet_NaN(), 0.0, 1.0}, 100ULL);
+        assert(!kf_guard.initialized());
+
+        uint64_t tg = 1'000'000'000ULL;
+        kf_guard.reset({1.0, 2.0, 1.5}, tg);
+        const uint64_t prev_rej = kf_guard.rejected_outliers();
+        for (int k = 0; k < 8; ++k) {
+            tg += 16'666'667ULL;
+            kf_guard.predict(1.0 / 60.0);
+            const bool nan_ok = kf_guard.update_with_sensor_model(
+                {std::numeric_limits<double>::quiet_NaN(), 2.0, 1.5},
+                {0.0, 0.0, 1.5}, 0.95, tg, tg);
+            assert(!nan_ok);
+        }
+        assert(kf_guard.rejected_outliers() == prev_rej + 8);
+        assert(kf_guard.consecutive_rejections() == 0);
+        assert(kf_guard.reacquisitions() == 0);
+        assert(std::isfinite(kf_guard.estimate().pos_world.x));
+
+        // Converge on slow motion, then jump +7m (outside 3.5m gate) to test re-acquisition
+        core::Vec3 p_jump{1.0, 2.0, 1.5};
+        const core::Vec3 v_jump{0.6, -0.4, 0.0};
+        for (int k = 0; k < 30; ++k) {
+            p_jump += v_jump * dt;
+            tg += 16'666'667ULL;
+            kf_guard.predict(dt);
+            assert(kf_guard.update_with_latency_compensation(p_jump, 0.95, tg, tg));
+        }
+
+        const core::Vec3 post_occl_pos{p_jump.x + 7.0, p_jump.y - 3.0, 1.5};
+        for (uint32_t k = 1; k <= 4; ++k) {
+            tg += 16'666'667ULL;
+            kf_guard.predict(dt);
+            assert(!kf_guard.update_with_latency_compensation(post_occl_pos, 0.90, tg, tg));
+            assert(kf_guard.consecutive_rejections() == k);
+        }
+        assert(kf_guard.reacquisitions() == 0);
+
+        // Low-confidence detection (< 0.50) must NOT trigger re-acquisition even on 5th rejection
+        tg += 16'666'667ULL;
+        kf_guard.predict(dt);
+        assert(!kf_guard.update_with_latency_compensation(post_occl_pos, 0.30, tg, tg));
+        assert(kf_guard.consecutive_rejections() == 5);
+        assert(kf_guard.reacquisitions() == 0);
+
+        // High-confidence detection triggers clean re-acquisition + max adaptive Q boost
+        tg += 16'666'667ULL;
+        kf_guard.predict(dt);
+        assert(kf_guard.update_with_latency_compensation(post_occl_pos, 0.88, tg, tg));
+        assert(kf_guard.reacquisitions() == 1);
+        assert(kf_guard.consecutive_rejections() == 0);
+        assert((kf_guard.estimate().pos_world - post_occl_pos).norm() < 1e-9);
+        assert(kf_guard.adaptive_q_scale() >= 7.9);
+
+        // Verify estimate_at() forward extrapolation, coast clamp, and stale timeout
+        core::Vec3 p_coast{2.0, -1.0, 1.5};
+        const core::Vec3 v_coast{2.0, 0.0, 0.0};
+        uint64_t tc = 5'000'000'000ULL;
+        kf_guard.reset(p_coast, tc);
+        for (int k = 0; k < 60; ++k) {
+            p_coast += v_coast * dt;
+            tc += 16'666'667ULL;
+            kf_guard.predict(dt);
+            assert(kf_guard.update_with_latency_compensation(p_coast, 0.95, tc, tc));
+        }
+        const auto est_now = kf_guard.estimate();
+        const auto est_100ms = kf_guard.estimate_at(est_now.timestamp_ns + 100'000'000ULL);
+        const auto est_500ms = kf_guard.estimate_at(est_now.timestamp_ns + 500'000'000ULL);
+        const auto est_stale = kf_guard.estimate_at(est_now.timestamp_ns + 1'200'000'000ULL);
+        assert(est_100ms.valid);
+        assert(std::abs(est_100ms.pos_world.x - (est_now.pos_world.x + est_now.vel_world.x * 0.10)) < 1e-9);
+        assert(est_100ms.confidence < est_now.confidence && est_100ms.confidence > 0.5);
+        // 500 ms query clamps extrapolation at max_extrapolation_s = 0.25 s
+        assert(est_500ms.valid);
+        assert(std::abs(est_500ms.pos_world.x - (est_now.pos_world.x + est_now.vel_world.x * 0.25)) < 1e-9);
+        // > 1.0 s stale timeout marks target invalid
+        assert(!est_stale.valid);
+        assert(est_stale.confidence == 0.0);
+    }
 
     // 2. Verify QuadrotorController produces hover equilibrium & symmetric rotor thrusts
     control::QuadrotorController ctrl;

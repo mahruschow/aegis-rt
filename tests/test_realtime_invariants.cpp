@@ -229,13 +229,14 @@ void test_zero_heap_allocations_in_flight_loop() {
                 det_grid.data(), 20, 20, plan_2x.meta());
 
             kf.predict(0.005);
-            kf.update_with_latency_compensation(
+            kf.update_with_sensor_model(
                 {3.2 + 0.002 * (i & 15), 0.4 + 0.01 * (i & 31), 1.3},
+                popped.drone_state.pos,
                 det.valid ? static_cast<double>(det.confidence) : 0.9,
                 popped.capture_timestamp_ns,
                 ts_ns);
 
-            auto est = kf.estimate();
+            auto est = kf.estimate_at(ts_ns + 5'000'000ULL);
             est.vel_world = {0.5, 2.2, 0.1};  // Agile target velocity for LOS yaw-rate FF
             const auto dist_ff = dob.estimate(popped.drone_state);
 

@@ -214,7 +214,7 @@ int main(int argc, char** argv) {
         aegis::core::TargetEstimate3D latest_estimate{};
         latest_estimate.pos_world = sim.current_target_gt_pos();
         latest_estimate.valid = true;
-        tracker.reset(latest_estimate.pos_world, aegis::core::now_ns());
+        tracker.reset(latest_estimate.pos_world, 0ULL);
 
         std::ofstream labels_csv;
         if (!opts.dump_dataset_dir.empty()) {
@@ -267,8 +267,9 @@ int main(int argc, char** argv) {
                     const uint64_t sim_capture_ns = desc.sequence_id * 15'000'000ULL;
                     const uint64_t perc_delay_ns =
                         static_cast<uint64_t>((timings.preprocess_us + timings.inference_us) * 1000.0);
-                    accepted_meas = tracker.update_with_latency_compensation(
-                        measured_3d, det.confidence, sim_capture_ns, sim_capture_ns + perc_delay_ns);
+                    accepted_meas = tracker.update_with_sensor_model(
+                        measured_3d, desc.camera_pos_world, det.confidence,
+                        sim_capture_ns, sim_capture_ns + perc_delay_ns);
                 }
 
                 const auto est = tracker.estimate();
@@ -343,16 +344,20 @@ int main(int argc, char** argv) {
                 est_copy = latest_estimate;
             }
             for (int sub = 0; sub < 3; ++sub) {
+                aegis::core::TargetEstimate3D est_sub = est_copy;
+                if (est_sub.valid && sub > 0) {
+                    est_sub.pos_world += est_sub.vel_world * (0.005 * static_cast<double>(sub));
+                }
                 double obs_clearance = 0.0;
                 const auto drone_st = sim.current_drone_state();
                 aegis::core::RotorCommand rotor_cmd{};
                 if (sim.is_rover()) {
                     rotor_cmd = rover_controller.compute_command(
-                        drone_st, est_copy, sim.obstacles().data(), sim.obstacles().size(), obs_clearance);
+                        drone_st, est_sub, sim.obstacles().data(), sim.obstacles().size(), obs_clearance);
                 } else {
                     const auto dist_accel = wind_observer.estimate(drone_st);
                     rotor_cmd = drone_controller.compute_command(
-                        drone_st, est_copy, sim.obstacles().data(), sim.obstacles().size(),
+                        drone_st, est_sub, sim.obstacles().data(), sim.obstacles().size(),
                         dist_accel, obs_clearance);
                     wind_observer.advance(drone_st, rotor_cmd, 0.005);
                 }
