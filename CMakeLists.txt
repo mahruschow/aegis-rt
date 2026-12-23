@@ -195,6 +195,10 @@ add_executable(test_letterbox_decode tests/test_letterbox_decode.cpp)
 target_link_libraries(test_letterbox_decode PRIVATE aegis_core)
 add_test(NAME LetterboxAndDecodeParityTest COMMAND test_letterbox_decode)
 
+add_executable(test_perception_control_loop tests/test_perception_control_loop.cpp)
+target_link_libraries(test_perception_control_loop PRIVATE aegis_core)
+add_test(NAME PerceptionControlClosedLoopTest COMMAND test_perception_control_loop)
+
 add_executable(test_ort_backend tests/test_ort_backend.cpp src/backends/ort_backend.cpp)
 target_include_directories(test_ort_backend PRIVATE include ${ONNXRUNTIME_INCLUDE_DIR})
 target_link_libraries(test_ort_backend PRIVATE aegis_core ${ONNXRUNTIME_LIBRARY})
